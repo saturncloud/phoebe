@@ -98,10 +98,8 @@ emit:
 # while it is set, for one transition build. wake.enabled requires atlasURL;
 # with neither credential wake is disabled (cold responses pass through)
 # rather than crashing the proxy. Because every call carries the token,
-# atlasURL must be https unless its host is cluster-local (a name ending in
-# .svc or .svc.cluster.local, or localhost, 127.0.0.1, ::1); an http URL to
-# any other host (for example a spoke pointing at Atlas's external address)
-# disables wake.
+# atlasURL must be https: Atlas's external URL, on the hub and on every remote
+# cluster. Any http URL, an in-cluster one included, disables wake.
 # timeout bounds one wake's request hold (default 300s). It MUST exceed the
 # real cold start — vLLM's cold reload measured ~2.5min on staging. If worker
 # restoration was confirmed but readiness exceeds this budget, the client gets
@@ -110,7 +108,7 @@ emit:
 # not impatience.
 # wake:
 #   enabled: true
-#   atlasURL: "http://atlas.saturn.svc.cluster.local:8000"
+#   atlasURL: "https://app.example.com"
 #   timeout: "300s"
 
 # Distributed admission for SHARED serving mode (OFF by default). This is

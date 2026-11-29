@@ -116,8 +116,20 @@ var errNoCredential = errors.New("atlas waker: no usable Atlas credential; the w
 
 // NewAtlas builds the waker. tokens is phoebe's Atlas service token source;
 // legacyToken is the transition build's shared secret. At least one is
-// required.
+// required. baseURL must be https (atlastoken.CheckAtlasURL).
 func NewAtlas(baseURL string, tokens atlastoken.Source, legacyToken string, log *logging.Logger) (*AtlasWaker, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return nil, errors.New("atlas waker: atlas URL is empty")
+	}
+	if err := atlastoken.CheckAtlasURL(baseURL); err != nil {
+		return nil, fmt.Errorf("atlas waker: %w", err)
+	}
+	return newAtlas(baseURL, tokens, legacyToken, log)
+}
+
+// newAtlas is NewAtlas without the https check, for this package's tests,
+// whose fake Atlas servers listen on plain http.
+func newAtlas(baseURL string, tokens atlastoken.Source, legacyToken string, log *logging.Logger) (*AtlasWaker, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, errors.New("atlas waker: atlas URL is empty")
 	}
@@ -129,9 +141,6 @@ func NewAtlas(baseURL string, tokens atlastoken.Source, legacyToken string, log 
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return nil, fmt.Errorf("atlas waker: invalid Atlas URL %q", baseURL)
-	}
-	if err := atlastoken.CheckAtlasURL(baseURL); err != nil {
-		return nil, fmt.Errorf("atlas waker: %w", err)
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// The wake token is an internal credential. Never send it through an

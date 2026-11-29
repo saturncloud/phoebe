@@ -445,7 +445,7 @@ type WakeSettings struct {
 
 	// AtlasURL is the Atlas base URL. Atlas validates the endpoint and
 	// performs the ordered worker-readiness-Planner transition. It must be
-	// https unless the host is cluster-local (atlastoken.CheckAtlasURL);
+	// https, Atlas's external URL, on the hub too (atlastoken.CheckAtlasURL);
 	// otherwise wake is disabled.
 	AtlasURL string `yaml:"atlasURL"`
 
