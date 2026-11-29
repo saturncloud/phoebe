@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log"
@@ -25,6 +26,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/saturncloud/phoebe/internal/admission"
+	"github.com/saturncloud/phoebe/internal/atlastoken"
 	"github.com/saturncloud/phoebe/internal/config"
 	"github.com/saturncloud/phoebe/internal/emit"
 	"github.com/saturncloud/phoebe/internal/gateway"
@@ -109,28 +111,48 @@ func TestBuildAdmissionLogsMeteringStoreFallback(t *testing.T) {
 	}
 }
 
+// serviceToken is a JWT-shaped token that expires in 2100 (atlastoken reads
+// only its exp).
+var serviceToken = "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":4102444800}`)) + ".sig"
+
 func TestBuildWakerConnectsBothModesToAtlas(t *testing.T) {
 	var wakeCalls int
-	atlas := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/internal/token-factory/inference-endpoints/wake":
-			wakeCalls++
-			if got := r.Header.Get("X-Saturn-Internal-Wake-Token"); got != "secret" {
-				t.Fatalf("wake token = %q, want secret", got)
-			}
-			w.WriteHeader(http.StatusNoContent)
-		case "/v1/models":
-			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"model-a"}]}`))
-		default:
+	// Atlas over https only (atlastoken.CheckAtlasURL); the graph frontend
+	// phoebe probes after the wake stays plain http.
+	atlas := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/internal/token-factory/inference-endpoints/wake" {
 			http.NotFound(w, r)
+			return
 		}
+		wakeCalls++
+		if got := r.Header.Get("Authorization"); got != "token "+serviceToken {
+			t.Fatalf("Authorization = %q, want the service token", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer atlas.Close()
-	atlasURL, err := url.Parse(atlas.URL)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"model-a"}]}`))
+	}))
+	defer upstream.Close()
+	upstreamURL, err := url.Parse(upstream.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(internalWakeTokenEnv, "secret")
+	// The waker clones http.DefaultTransport: let it trust the test server.
+	defaultTransport := http.DefaultTransport
+	http.DefaultTransport = atlas.Client().Transport
+	defer func() { http.DefaultTransport = defaultTransport }()
+	t.Setenv(internalWakeTokenEnv, "")
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(serviceToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(atlastoken.EnvFile, tokenFile)
 
 	s := &config.Settings{}
 	s.Wake.Enabled = true
@@ -140,7 +162,7 @@ func TestBuildWakerConnectsBothModesToAtlas(t *testing.T) {
 		t.Fatal("buildWaker returned nil for a valid Atlas configuration")
 	}
 	err = built.Wake(context.Background(), proxy.WakeTarget{
-		ResourceID: "dep-1", UpstreamHost: atlasURL.Host, ServedModel: "model-a",
+		ResourceID: "dep-1", UpstreamHost: upstreamURL.Host, ServedModel: "model-a",
 		ServingMode: identity.ServingModeDedicated,
 	})
 	if err != nil {
@@ -150,7 +172,7 @@ func TestBuildWakerConnectsBothModesToAtlas(t *testing.T) {
 		t.Fatalf("Atlas wake calls = %d, want 1", wakeCalls)
 	}
 	err = built.Wake(context.Background(), proxy.WakeTarget{
-		ResourceID: "model-1", UpstreamHost: atlasURL.Host, ServedModel: "model-a",
+		ResourceID: "model-1", UpstreamHost: upstreamURL.Host, ServedModel: "model-a",
 		ServingMode: identity.ServingModeShared,
 	})
 	if err != nil {
@@ -163,6 +185,7 @@ func TestBuildWakerConnectsBothModesToAtlas(t *testing.T) {
 
 func TestBuildWakerLogsMissingDedicatedToken(t *testing.T) {
 	t.Setenv(internalWakeTokenEnv, "")
+	t.Setenv(atlastoken.EnvFile, "")
 	var buf bytes.Buffer
 	logger := &logging.Logger{
 		Debug: log.New(io.Discard, "", 0),
@@ -172,11 +195,11 @@ func TestBuildWakerLogsMissingDedicatedToken(t *testing.T) {
 	}
 	s := &config.Settings{}
 	s.Wake.Enabled = true
-	s.Wake.AtlasURL = "http://atlas.internal"
+	s.Wake.AtlasURL = "https://app.example.com"
 	if built := buildWaker(s, logger); built != nil {
 		t.Fatalf("buildWaker returned %T without %s, want nil", built, internalWakeTokenEnv)
 	}
-	if got := buf.String(); !strings.Contains(got, "Atlas actuator unavailable") || !strings.Contains(got, "internal wake token is empty") {
+	if got := buf.String(); !strings.Contains(got, "Atlas actuator unavailable") || !strings.Contains(got, "no Atlas service token file") {
 		t.Fatalf("missing-token startup log = %q", got)
 	}
 }
