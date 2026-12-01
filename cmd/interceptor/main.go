@@ -323,8 +323,9 @@ func buildWaker(s *config.Settings, log *logging.Logger) proxy.Waker {
 		return nil
 	}
 	// phoebe's Atlas service token (tf-internal:wake), re-read from its
-	// mounted Secret before every call. The legacy shared secret is sent too
-	// for the one transition build (internal/waker internalWakeHeader).
+	// mounted Secret before every call. While the transition build's legacy
+	// shared secret is set, phoebe sends that instead (internal/waker
+	// setCredentials), so no Atlas build in a rollout refuses the wake.
 	var tokens atlastoken.Source
 	if path := os.Getenv(atlastoken.EnvFile); path != "" {
 		file, err := atlastoken.NewFile(path, log)
