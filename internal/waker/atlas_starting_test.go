@@ -55,9 +55,9 @@ func TestAtlasWakerHoldEndingWhileWorkersStartIsNotReadyWithThePhase(t *testing.
 		}
 		return "pulling_image"
 	})
-	waker, err := NewAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
+	waker, err := newAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
 	if err != nil {
-		t.Fatalf("NewAtlas: %v", err)
+		t.Fatalf("newAtlas: %v", err)
 	}
 	waker.pollInterval = time.Millisecond
 	waker.loopWindow = 2 * time.Second
@@ -82,9 +82,9 @@ func TestAtlasWakerHoldEndingWhileWorkersStartIsNotReadyWithThePhase(t *testing.
 // gets the same starting answer.
 func TestAtlasWakerLoopEndingWhileWorkersStartStaysStarting(t *testing.T) {
 	atlas, _ := startingAtlas(t, func(int32) string { return "loading_model" })
-	waker, err := NewAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
+	waker, err := newAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
 	if err != nil {
-		t.Fatalf("NewAtlas: %v", err)
+		t.Fatalf("newAtlas: %v", err)
 	}
 	waker.pollInterval = time.Millisecond
 	waker.loopWindow = 50 * time.Millisecond
@@ -110,9 +110,9 @@ func TestAtlasWakerOtherAtlas503StaysStatusUnknown(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(body))
 		}))
-		waker, err := NewAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
+		waker, err := newAtlas(atlas.URL, staticToken("svc-token"), "", logging.New(logging.ERROR))
 		if err != nil {
-			t.Fatalf("NewAtlas: %v", err)
+			t.Fatalf("newAtlas: %v", err)
 		}
 		waker.pollInterval = time.Millisecond
 		waker.loopWindow = time.Second
