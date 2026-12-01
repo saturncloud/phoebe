@@ -1039,7 +1039,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// is retried once. Successful responses remain streaming because the
 	// transport buffers only candidate 404/503 responses.
 	if s.wakeEnabled(id) && inferenceRequestPathAllowed(routePath) {
-		wakeTransport = s.newWakeTransport(rp.Transport, upstream, id, wakeServedModel, requestID, admitted)
+		// A wake route forwards through wakeUpstreamTransport, not the
+		// upstreamTransport newUpstreamProxy set: it has the same connection
+		// pool and also the short dial timeout, so a frontend that drops the
+		// connection starts the wake after wakeDialTimeout, not after 30 s.
+		wakeTransport = s.newWakeTransport(wakeUpstreamTransport, upstream, id, wakeServedModel, requestID, admitted)
 		rp.Transport = wakeTransport
 	}
 	// A bound dedicated route with no wake path answers its cold response as
