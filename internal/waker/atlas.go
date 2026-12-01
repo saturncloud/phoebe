@@ -440,30 +440,30 @@ func atlasStartingPhase(body []byte) (phase string, ok bool) {
 	return answer.Phase, true
 }
 
-// setCredentials puts phoebe's service token in Authorization when it has a
-// usable one, and the legacy header when the transition secret is set (an
-// Atlas of the previous build reads only that). A new Atlas decides on
-// Authorization when it is present. With neither, nothing is sent.
+// setCredentials puts ONE credential on the wake call. While the transition
+// build's legacy secret is set, phoebe sends only the legacy header: every
+// Atlas build accepts it, while an Atlas of the previous build refuses any
+// request whose Authorization carries a scoped token, so sending both would
+// fail every wake for as long as old Atlas pods serve during a rollout. With
+// no legacy secret (a remote cluster, or the build after the transition),
+// phoebe sends its service token in Authorization. With neither, nothing is
+// sent.
 func (w *AtlasWaker) setCredentials(req *http.Request) error {
-	sent := false
+	if w.legacyToken != "" {
+		req.Header.Set(internalWakeHeader, w.legacyToken)
+		return nil
+	}
 	var tokenErr error
 	if w.tokens != nil {
 		token, err := w.tokens.Token()
 		if err == nil {
 			req.Header.Set("Authorization", "token "+token)
-			sent = true
+			return nil
 		}
 		tokenErr = err
 	}
-	if w.legacyToken != "" {
-		req.Header.Set(internalWakeHeader, w.legacyToken)
-		sent = true
-	}
-	if !sent {
-		// Nothing was dispatched, so the wake is unavailable, not unknown.
-		return fmt.Errorf("%w: %w: %v", proxy.ErrWakeUnavailable, errNoCredential, tokenErr)
-	}
-	return nil
+	// Nothing was dispatched, so the wake is unavailable, not unknown.
+	return fmt.Errorf("%w: %w: %v", proxy.ErrWakeUnavailable, errNoCredential, tokenErr)
 }
 
 func (w *AtlasWaker) waitReady(ctx context.Context, upstreamHost, servedModel string) error {

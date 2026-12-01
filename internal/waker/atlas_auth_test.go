@@ -74,11 +74,14 @@ func TestWakeSendsTheServiceTokenInAuthorization(t *testing.T) {
 
 // Transition build: an Atlas pod of the previous build reads only the legacy
 // header, so both are sent while the legacy secret is set.
-func TestWakeSendsBothCredentialsDuringTheTransition(t *testing.T) {
+func TestWakeSendsOnlyTheLegacyHeaderWhileItIsSet(t *testing.T) {
+	// An Atlas of the previous build refuses a scoped token in Authorization
+	// before it reads the legacy header, so during the transition build
+	// phoebe sends the legacy header alone. Every Atlas build accepts it.
 	w, _ := newAtlas("http://atlas.saturn.svc", staticToken("svc-token"), "legacy", logging.New(logging.ERROR))
 	h := captureHeaders(t, w)
-	if h.Get("Authorization") != "token svc-token" || h.Get(internalWakeHeader) != "legacy" {
-		t.Fatalf("headers = %v", h)
+	if h.Get("Authorization") != "" || h.Get(internalWakeHeader) != "legacy" {
+		t.Fatalf("headers = %v, want only the legacy header", h)
 	}
 }
 
