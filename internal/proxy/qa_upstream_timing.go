@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"os"
 	"strings"
@@ -15,6 +16,23 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+// qaUpstreamPhaseSeconds splits the time to response headers into its parts:
+// conn_wait (GetConn to GotConn: pool or dial), write (GotConn to WroteRequest)
+// and server (WroteRequest to the first response byte). qaUpstreamConns counts
+// connections by whether they were reused.
+var qaUpstreamPhaseSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	Namespace: metricsNamespace,
+	Name:      "qa_upstream_phase_seconds",
+	Help:      "QA only: parts of the time to response headers.",
+	Buckets:   []float64{.0001, .0005, .001, .002, .004, .006, .008, .01, .015, .02, .03, .05, .1, .25, .5},
+}, []string{"phase"})
+
+var qaUpstreamConns = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Namespace: metricsNamespace,
+	Name:      "qa_upstream_conns_total",
+	Help:      "QA only: connections used for upstream requests, by reused=true|false.",
+}, []string{"reused"})
 
 var qaUpstreamSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 	Namespace: metricsNamespace,
@@ -56,6 +74,26 @@ func qaDump(r *http.Request) {
 func (t qaTimedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	qaDump(r)
 	start := time.Now()
+	var getConn, gotConn, wrote time.Time
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) { getConn = time.Now() },
+		GotConn: func(info httptrace.GotConnInfo) {
+			gotConn = time.Now()
+			qaUpstreamConns.WithLabelValues(fmt.Sprint(info.Reused)).Inc()
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote = time.Now() },
+		GotFirstResponseByte: func() {
+			first := time.Now()
+			if !getConn.IsZero() && !gotConn.IsZero() {
+				qaUpstreamPhaseSeconds.WithLabelValues("conn_wait").Observe(gotConn.Sub(getConn).Seconds())
+			}
+			if !gotConn.IsZero() && !wrote.IsZero() {
+				qaUpstreamPhaseSeconds.WithLabelValues("write").Observe(wrote.Sub(gotConn).Seconds())
+				qaUpstreamPhaseSeconds.WithLabelValues("server").Observe(first.Sub(wrote).Seconds())
+			}
+		},
+	}
+	r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
 	resp, err := t.next.RoundTrip(r)
 	if err != nil {
 		return resp, err
