@@ -537,11 +537,9 @@ func isDialFailure(ctx context.Context, err error) bool {
 const wakeDialTimeout = 5 * time.Second
 
 // wakeUpstreamTransport is the upstream transport of wakeable routes: the
-// pooled upstream transport (newUpstreamTransport, which keeps connections to
-// the frontend open for reuse) with wakeDialTimeout. It is its own pool, apart
-// from upstreamTransport, because only it has the short dial timeout.
+// default transport with wakeDialTimeout.
 var wakeUpstreamTransport http.RoundTripper = func() *http.Transport {
-	t := newUpstreamTransport()
+	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DialContext = (&net.Dialer{Timeout: wakeDialTimeout, KeepAlive: 30 * time.Second}).DialContext
 	return t
 }()

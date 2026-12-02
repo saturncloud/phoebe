@@ -75,12 +75,9 @@ func wrapTrailerStrip(r *http.Request) {
 // the upstream (the metered forward and the wake probes). Its Director strips
 // every X-Saturn-* name from the outbound request's own Trailer map, the
 // one the transport sends. Request.Clone deep-copies Trailer, so this second
-// strip covers a clone made from a trailer map that was not yet clean. It
-// forwards through the shared upstreamTransport, which keeps connections to the
-// engine open for reuse.
+// strip covers a clone made from a trailer map that was not yet clean.
 func newUpstreamProxy(upstream *url.URL) *httputil.ReverseProxy {
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	rp.Transport = upstreamTransport
 	director := rp.Director
 	rp.Director = func(out *http.Request) {
 		director(out)
