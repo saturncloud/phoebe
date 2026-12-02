@@ -4,8 +4,13 @@ package proxy
 // split phoebe's request time into the upstream call and everything around it.
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httputil"
+	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,7 +25,36 @@ var qaUpstreamSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 
 type qaTimedTransport struct{ next http.RoundTripper }
 
+// qaDumped counts the upstream requests written to /tmp/qa-upstream-requests.txt.
+var qaDumped atomic.Int64
+
+// qaDump writes the first 20 upstream requests' headers (credentials redacted)
+// and body sizes, so the exact request phoebe sends the engine can be replayed.
+func qaDump(r *http.Request) {
+	if qaDumped.Add(1) > 20 {
+		return
+	}
+	c := r.Clone(r.Context())
+	for k := range c.Header {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "auth") || strings.Contains(lk, "token") || strings.Contains(lk, "key") ||
+			strings.Contains(lk, "cookie") || strings.Contains(lk, "secret") {
+			c.Header[k] = []string{"[redacted]"}
+		}
+	}
+	dump, err := httputil.DumpRequestOut(&http.Request{Method: c.Method, URL: c.URL, Header: c.Header,
+		Host: c.Host, Proto: c.Proto, ProtoMajor: 1, ProtoMinor: 1}, false)
+	f, ferr := os.OpenFile("/tmp/qa-upstream-requests.txt", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if ferr != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "---- content-length=%d transfer-encoding=%v body-type=%T dump-err=%v\n%s\n",
+		r.ContentLength, r.TransferEncoding, r.Body, err, dump)
+}
+
 func (t qaTimedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	qaDump(r)
 	start := time.Now()
 	resp, err := t.next.RoundTrip(r)
 	if err != nil {
