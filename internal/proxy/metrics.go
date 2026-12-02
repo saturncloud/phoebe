@@ -136,6 +136,7 @@ func newMetrics() *metrics {
 		}, inFlightLabels),
 		resources: map[string]struct{}{},
 	}
+	m.registry.MustRegister(qaUpstreamSeconds)
 	m.registry.MustRegister(
 		m.requestDuration, m.wakeHold, m.inFlight,
 		collectors.NewGoCollector(),

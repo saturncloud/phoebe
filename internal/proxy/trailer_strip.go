@@ -80,7 +80,7 @@ func wrapTrailerStrip(r *http.Request) {
 // engine open for reuse.
 func newUpstreamProxy(upstream *url.URL) *httputil.ReverseProxy {
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	rp.Transport = upstreamTransport
+	rp.Transport = qaTimedTransport{next: upstreamTransport}
 	director := rp.Director
 	rp.Director = func(out *http.Request) {
 		director(out)
