@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -101,6 +103,14 @@ func (s *Server) serve(stop <-chan os.Signal) error {
 func newMetricsServer(addr string, metricsHandler http.Handler) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metricsHandler)
+	// QA ONLY (issue 66, never merge): where requests wait under load. No heap
+	// profile, which could hold request tokens.
+	runtime.SetBlockProfileRate(10000)   // one sample per 10 us blocked
+	runtime.SetMutexProfileFraction(100) // one in 100 contended locks
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+	mux.Handle("/debug/pprof/block", pprof.Handler("block"))
+	mux.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
 	return &http.Server{
 		Addr:              addr,
 		Handler:           mux,
