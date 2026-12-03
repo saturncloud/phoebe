@@ -24,6 +24,10 @@ type Config struct {
 	WorkerCount int // number of goroutines draining the event channel
 	ChanBuf     int // buffered channel capacity before falling to WAL
 
+	// XADDBatchSize is the most queued events a worker sends to Valkey in one
+	// pipelined round trip. Defaults to defaultXADDBatchSize if zero.
+	XADDBatchSize int
+
 	// XADDTimeout is the per-XADD context deadline. Defaults to 2s if zero.
 	// Set lower in tests to avoid slow retries when Valkey is down.
 	XADDTimeout time.Duration
@@ -36,6 +40,11 @@ type Config struct {
 	ShipInterval  time.Duration // how often the shipper retries draining the WAL
 	ShipBatchSize int           // max events per ship batch during a drain
 }
+
+// defaultXADDBatchSize bounds one pipelined XADD round trip: large enough that
+// four workers keep far ahead of the request rate, small enough that a batch
+// stays well under the 2 s XADD deadline.
+const defaultXADDBatchSize = 128
 
 // DefaultConfig returns a Config with safe, production-ready defaults.
 func DefaultConfig() Config {
