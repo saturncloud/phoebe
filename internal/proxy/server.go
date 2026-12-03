@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"syscall"
@@ -101,6 +102,13 @@ func (s *Server) serve(stop <-chan os.Signal) error {
 func newMetricsServer(addr string, metricsHandler http.Handler) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metricsHandler)
+	// QA ONLY (issue 134, never merge): an execution trace and CPU and
+	// goroutine profiles, to see where requests wait under load. No heap
+	// profile, which could hold request tokens. Block and mutex sampling
+	// stay off so they don't slow the run being measured.
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
 	return &http.Server{
 		Addr:              addr,
 		Handler:           mux,
