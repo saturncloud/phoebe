@@ -124,12 +124,14 @@ const wakeNeverServedHeader = "X-Phoebe-Wake-Never-Served"
 
 // writeWakeStarting answers a held cold request whose scale-up was triggered
 // but whose worker was not ready before the hold expired: 503 + Retry-After +
-// a JSON error body in phoebe's {"error": "..."} shape. The cold upstream
+// a JSON error body (writeRetryLater: phoebe's {"error": "..."} shape, or on
+// an org host the OpenAI error object with code endpoint_starting) whose
+// message is wakeStartingMessage(phase). The cold upstream
 // response (a Dynamo 404 "Model not found", or the not-ready 503) is NOT
 // passed through: a 404 tells API clients the model does not exist and they
 // do not retry it, which is wrong while the model is starting.
-func writeWakeStarting(w http.ResponseWriter, requestID, phase string) {
-	writeRetryLater(w, requestID, wakeStartingMessage(phase))
+func writeWakeStarting(ctx context.Context, w http.ResponseWriter, requestID, phase string) {
+	writeRetryLater(ctx, w, requestID, wakeStartingMessage(phase))
 }
 
 // The startup phases Atlas reports on its wake_starting answer (saturn
@@ -175,36 +177,45 @@ func wakeStartingPhase(err error) string {
 	return ""
 }
 
-func writeWakeUnavailable(w http.ResponseWriter, requestID string) {
-	writeRetryLater(w, requestID, "The wake service is unavailable; retry in about "+
+func writeWakeUnavailable(ctx context.Context, w http.ResponseWriter, requestID string) {
+	writeRetryLater(ctx, w, requestID, "The wake service is unavailable; retry in about "+
 		strconv.Itoa(wakeRetryAfterSeconds)+" seconds.")
 }
 
-func writeWakeStatusUnknown(w http.ResponseWriter, requestID string) {
-	writeRetryLater(w, requestID, "The wake service could not confirm whether startup began; retry in about "+
+func writeWakeStatusUnknown(ctx context.Context, w http.ResponseWriter, requestID string) {
+	writeRetryLater(ctx, w, requestID, "The wake service could not confirm whether startup began; retry in about "+
 		strconv.Itoa(wakeRetryAfterSeconds)+" seconds.")
 }
 
 // writeRetryLater is phoebe's one retryable 503 answer: Retry-After
-// (wakeRetryAfterSeconds), the request id, and a JSON {"error": msg} body.
-// The wake writers, the dedicated cold-hold overflow (D4) and, through
+// (wakeRetryAfterSeconds), the request id, and a JSON error body. The wake
+// writers, the dedicated cold-hold overflow (D4) and, through
 // writeRetryLaterAfter, the request-buffer-full refusal (D43) all answer
-// through it so the shape cannot drift between them.
-func writeRetryLater(w http.ResponseWriter, requestID, msg string) {
-	writeRetryLaterAfter(w, requestID, msg, wakeRetryAfterSeconds)
+// through it so the shape cannot drift between them. On an org-host request
+// (ctx marked by withOrgHostErrors) the body is the OpenAI error object with
+// type server_error and code endpoint_starting (tenant-domains design 3.2);
+// everywhere else it keeps the {"error": msg} shape.
+func writeRetryLater(ctx context.Context, w http.ResponseWriter, requestID, msg string) {
+	writeRetryLaterAfter(ctx, w, requestID, msg, orgHostCodeEndpointStarting, wakeRetryAfterSeconds)
 }
 
-// writeRetryLaterAfter is writeRetryLater with its own Retry-After seconds.
-func writeRetryLaterAfter(w http.ResponseWriter, requestID, msg string, retryAfterSeconds int) {
-	body, _ := json.Marshal(map[string]string{"error": msg})
+// writeRetryLaterAfter is writeRetryLater with its own org-host error code
+// and Retry-After seconds.
+func writeRetryLaterAfter(ctx context.Context, w http.ResponseWriter, requestID, msg, orgHostCode string, retryAfterSeconds int) {
 	h := w.Header()
+	h.Set("Retry-After", strconv.Itoa(retryAfterSeconds))
+	if orgHostErrors(ctx) {
+		writeClientError(w, requestID, http.StatusServiceUnavailable,
+			clientError{Message: msg, Type: "server_error", Code: orgHostCode})
+		return
+	}
+	body, _ := json.Marshal(map[string]string{"error": msg})
 	if requestID != "" {
 		// A refusal before the attempt id is minted (the request-buffer
 		// budget at body admission) has none to echo.
 		h.Set(requestIDHeader, requestID)
 	}
 	h.Set("Content-Type", "application/json")
-	h.Set("Retry-After", strconv.Itoa(retryAfterSeconds))
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusServiceUnavailable)
 	_, _ = w.Write(body)
@@ -397,7 +408,7 @@ func (t *wakeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 			t.server.log.Warn.Printf("wake: dedicated cold-hold limit reached request_id=%s resource_id=%s",
 				t.requestID, t.target.ResourceID)
 			buf := newBufferingResponseWriter()
-			writeDedicatedColdHoldsFull(buf, t.requestID)
+			writeDedicatedColdHoldsFull(req.Context(), buf, t.requestID)
 			return bufferedHTTPResponse(req, buf, true), nil
 		}
 		releaseHold = release // idempotent (acquire), so the explicit call and the defer are both safe
@@ -487,7 +498,7 @@ func (t *wakeRoundTripper) noBackendResponse(req *http.Request, resp *http.Respo
 	_ = resp.Body.Close()
 	t.neverServed = true
 	buf := newBufferingResponseWriter()
-	writeRetryLater(buf, t.requestID, coldUnavailableMessage)
+	writeRetryLater(req.Context(), buf, t.requestID, coldUnavailableMessage)
 	return bufferedHTTPResponse(req, buf, true)
 }
 
@@ -826,32 +837,30 @@ func bufferedHTTPResponse(req *http.Request, buf *bufferingResponseWriter, never
 
 func wakeStartingResponse(req *http.Request, requestID, phase string) *http.Response {
 	buf := newBufferingResponseWriter()
-	writeWakeStarting(buf, requestID, phase)
+	writeWakeStarting(req.Context(), buf, requestID, phase)
 	return bufferedHTTPResponse(req, buf, true)
 }
 
 // adapterNotLoadedResponse is the answer to a held request for a not-ready
-// adapter that was not served (Q69): 503 with the plain "adapter_not_loaded"
-// body the gateway always answered, plus Retry-After and the request id.
+// adapter that was not served (Q69): 503 with the OpenAI-shaped
+// adapter_not_loaded error (code "adapter_not_loaded"; plain text before
+// issue #71), plus Retry-After and the request id.
 func adapterNotLoadedResponse(req *http.Request, requestID string) *http.Response {
 	buf := newBufferingResponseWriter()
 	buf.Header().Set("Retry-After", strconv.Itoa(wakeRetryAfterSeconds))
-	if requestID != "" {
-		buf.Header().Set(requestIDHeader, requestID)
-	}
-	http.Error(buf, "adapter_not_loaded", http.StatusServiceUnavailable)
+	writeClientError(buf, requestID, http.StatusServiceUnavailable, gatewayAdapterNotLoaded)
 	return bufferedHTTPResponse(req, buf, true)
 }
 
 func wakeUnavailableResponse(req *http.Request, requestID string) *http.Response {
 	buf := newBufferingResponseWriter()
-	writeWakeUnavailable(buf, requestID)
+	writeWakeUnavailable(req.Context(), buf, requestID)
 	return bufferedHTTPResponse(req, buf, true)
 }
 
 func wakeStatusUnknownResponse(req *http.Request, requestID string) *http.Response {
 	buf := newBufferingResponseWriter()
-	writeWakeStatusUnknown(buf, requestID)
+	writeWakeStatusUnknown(req.Context(), buf, requestID)
 	return bufferedHTTPResponse(req, buf, true)
 }
 
