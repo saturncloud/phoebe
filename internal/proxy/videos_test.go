@@ -63,11 +63,11 @@ func newVideoServer(t *testing.T) (*Server, *videoBackend) {
 	return srv, backend
 }
 
-// TestPerEndpointRouteServesNoVideoPaths: video is served on the org host
+// TestPerEndpointRouteAnswersVideosWith404: video is served on the org host
 // only (issue #13, decision 1). A per-endpoint route never reaches
 // phoebe-videos, whatever it carries: X-Saturn-Video-Limits is not a trusted
 // header any more, so a forged (or stale) copy marks nothing.
-func TestPerEndpointRouteServesNoVideoPaths(t *testing.T) {
+func TestPerEndpointRouteAnswersVideosWith404(t *testing.T) {
 	srv, backend := newVideoServer(t)
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/v1/videos"},
@@ -83,8 +83,8 @@ func TestPerEndpointRouteServesNoVideoPaths(t *testing.T) {
 			}
 			rr := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(rr, req)
-			if rr.Code == http.StatusOK {
-				t.Errorf("%s %s (limits header %v): served on a per-endpoint route", tc.method, tc.path, limits)
+			if rr.Code != http.StatusNotFound {
+				t.Errorf("%s %s (limits header %v): %d %s, want 404 on a per-endpoint route", tc.method, tc.path, limits, rr.Code, rr.Body)
 			}
 		}
 	}
