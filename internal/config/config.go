@@ -70,6 +70,12 @@ type Settings struct {
 	// only fairness/capacity limits for otherwise authorized, valid requests.
 	Admission AdmissionSettings `yaml:"admission"`
 
+	// Videos configures the hand-off of the org host's /v1/videos requests
+	// to the phoebe-videos service. OFF by default (empty serviceUrl): video
+	// requests served from this cluster answer 404. The shared token comes
+	// from PHOEBE_VIDEOS_TOKEN.
+	Videos VideosSettings `yaml:"videos"`
+
 	// --- Parsed settings (populated by parse) ---
 
 	ListenAddr  string        `yaml:"-"`
@@ -98,7 +104,10 @@ type ProtectionSettings struct {
 	StreamStallTimeoutStr string        `yaml:"streamStallTimeout"`
 	StreamStallTimeout    time.Duration `yaml:"-"`
 	// MaxStreamDurationStr bounds a whole request, from arrival to the last
-	// response byte, including any wake hold.
+	// response byte, including any wake hold. One request is exempt: a video
+	// content download (GET /v1/videos/{id}/content), a stored file that
+	// cannot be resumed; the stall bounds still apply to it
+	// (proxy.exemptFromMaxStreamDuration).
 	MaxStreamDurationStr string        `yaml:"maxStreamDuration"`
 	MaxStreamDuration    time.Duration `yaml:"-"`
 	// MaxResponseBufferBytesPerStream caps the response bytes phoebe holds in
@@ -392,6 +401,12 @@ type IOLogSettings struct {
 
 	// MaxBodyBytes caps the buffered response-body copy (default 256 KiB if 0).
 	MaxBodyBytes int `yaml:"maxBodyBytes"`
+}
+
+// VideosSettings is the YAML shape for the video hand-off.
+type VideosSettings struct {
+	// ServiceURL is the phoebe-videos Service, http://host:port.
+	ServiceURL string `yaml:"serviceUrl"`
 }
 
 // GatewaySettings is the YAML shape for the TF gateway resolution path.

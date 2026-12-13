@@ -37,6 +37,7 @@ import (
 //	                                   another cluster. Exactly one of upstream
 //	                                   and forward_url is set.
 //	           serving_profile       — as X-Saturn-Serving-Profile
+//	           video_limits          — compact JSON, or empty (chat endpoint)
 //	           state                 — "running" | "stopped" (required)
 //	           cluster               — the serving cluster's name (informational)
 //	           org_host_url          — https://<label>-inference.<install domain>/v1,
@@ -66,6 +67,7 @@ type DedicatedEndpoint struct {
 	Upstream       string // host:port; empty on a forwarding copy
 	ForwardURL     string // https://host; empty on the serving cluster's row
 	ServingProfile string
+	VideoLimits    string
 	State          string
 	Cluster        string
 	OrgHostURL     string
@@ -138,6 +140,7 @@ func parseDedicatedConfigMap(cm *corev1.ConfigMap) (DedicatedEndpoint, error) {
 		Upstream:       upstream,
 		ForwardURL:     strings.TrimRight(forward, "/"),
 		ServingProfile: d["serving_profile"],
+		VideoLimits:    d["video_limits"],
 		State:          d["state"],
 		Cluster:        d["cluster"],
 		OrgHostURL:     d["org_host_url"],

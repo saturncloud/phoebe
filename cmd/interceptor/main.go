@@ -29,6 +29,10 @@ import (
 // transition build (internal/waker internalWakeHeader).
 const internalWakeTokenEnv = "TF_INTERNAL_WAKE_TOKEN"
 
+// videosTokenEnv is the token the interceptor and phoebe-videos share for the
+// in-cluster hand-off (not an Atlas credential).
+const videosTokenEnv = "PHOEBE_VIDEOS_TOKEN"
+
 func main() {
 	settingsFile := flag.String("f", "/etc/saturn/config/settings.yaml", "Settings YAML file path")
 	flag.Parse()
@@ -85,6 +89,15 @@ func main() {
 		// with the deprecated Postgres resolver they stay off and org-host
 		// requests are refused (fail closed).
 		srv = srv.WithOrgHosts(gwResolver, settings.Gateway.SharedBaseURL)
+	}
+	// Video is served on the org host only (issue #13); WithVideos without
+	// org hosts leaves every video request a 404.
+	srv, err = srv.WithVideos(settings.Videos.ServiceURL, os.Getenv(videosTokenEnv))
+	if err != nil {
+		log.Error.Fatalf("videos: %v", err)
+	}
+	if settings.Videos.ServiceURL != "" && os.Getenv(videosTokenEnv) == "" {
+		log.Error.Printf("videos: videos.serviceUrl is set but %s is empty; video requests answer 404", videosTokenEnv)
 	}
 	srvErr := srv.Run()
 

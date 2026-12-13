@@ -192,7 +192,7 @@ const (
 
 	// HeaderOrgHost marks a request that arrived on an org host,
 	// <label>-inference.<domain> (issue #71, tenant-domains design 4.1): the
-	// route that serves one org's dedicated endpoints. Only the saturn-k8s
+	// route that serves one org's dedicated endpoints and their videos. Only the saturn-k8s
 	// tf-org-hosts route's header Middleware sets it, after the org-host
 	// ForwardAuth (auth-server /tf/org-host, which asks Atlas's
 	// /api/auth/org-host/check) has pinned the host's org (HeaderOrgID).
@@ -288,6 +288,13 @@ type Identity struct {
 	// (parseTrustedGroupScopes); Identity carries the envelope verbatim,
 	// exactly like the eight scoped rate-limit fields above.
 	GroupScopes string
+	// VideoLimits is a video generation endpoint's limits (compact JSON,
+	// videos.Limits), non-empty only on a video endpoint. It is never read
+	// from a request header: phoebe sets it from the endpoint's served-model
+	// registry row (video_limits) on the org host (issue #13, decision 1:
+	// video is served on the org host only, and no route stamps
+	// X-Saturn-Video-Limits). FromRequest always leaves it empty.
+	VideoLimits string
 	// OrgHost reports the request arrived on an org host (HeaderOrgHost ==
 	// "true"). The org comes from the edge (OrgID); phoebe resolves the
 	// endpoint from the registry and fills the routing and billing fields.

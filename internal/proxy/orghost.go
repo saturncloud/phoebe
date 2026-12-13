@@ -2,7 +2,8 @@ package proxy
 
 // ORG HOSTS (issue #71, tenant-domains design sections 3, 4.4, 5 and 7).
 //
-// <label>-inference.<domain> serves one org's dedicated endpoints. The
+// <label>-inference.<domain> serves one org's dedicated endpoints and their
+// videos (issue #13, orghost_videos.go). The
 // saturn-k8s tf-org-hosts route strips every X-Saturn-* header at the edge,
 // runs the org-host ForwardAuth (auth-server /tf/org-host, which asks Atlas's
 // /api/auth/org-host/check and copies back only the org, auth and owner ids
@@ -73,7 +74,7 @@ var endpointScopeRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 func orgHostConflictingMarkers(id identity.Identity) bool {
 	return id.Gateway || id.Upstream != "" || id.ResourceID != "" ||
 		id.ServedModel != "" || id.ServingMode != "" || id.ServingProfile != "" ||
-		id.BaseModel != "" || id.Adapter != "" || id.ResourceType != ""
+		id.VideoLimits != "" || id.BaseModel != "" || id.Adapter != "" || id.ResourceType != ""
 }
 
 // orgHostForwardedHeader marks a request one entry cluster forwarded to the
@@ -87,7 +88,7 @@ const orgHostForwardedHeader = "Saturn-Org-Host-Forwarded"
 // serveOrgHost handles a request marked X-Saturn-Org-Host. It returns true
 // when it filled id from a local dedicated row and handleProxy must continue
 // down the dedicated path; false when it has already answered (a refusal, a
-// local answer such as /v1/models, or a forward).
+// local answer such as /v1/models, a video request or a forward).
 func (s *Server) serveOrgHost(w http.ResponseWriter, r *http.Request, id *identity.Identity, routePath string, pathCanonical bool) bool {
 	forwarded := r.Header.Get(orgHostForwardedHeader) != ""
 	r.Header.Del(orgHostForwardedHeader)
@@ -117,6 +118,10 @@ func (s *Server) serveOrgHost(w http.ResponseWriter, r *http.Request, id *identi
 		return false
 	}
 
+	if routePath == "/v1/videos" || strings.HasPrefix(routePath, "/v1/videos/") {
+		s.serveOrgHostVideos(w, r, *id, routePath, forwarded)
+		return false
+	}
 	if routePath == "/v1/models" {
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -163,6 +168,11 @@ func (s *Server) serveOrgHost(w http.ResponseWriter, r *http.Request, id *identi
 	if !ok {
 		return false
 	}
+	if ep.VideoLimits != "" {
+		// A video endpoint serves the video API only.
+		writeClientError(w, "", http.StatusNotFound, orgHostVideoEndpointOnly)
+		return false
+	}
 	if ep.Forwards() {
 		// The forward needs the key: the serving cluster's edge checks it again.
 		s.forwardOrgHost(w, r, *id, ep, forwarded)
@@ -204,7 +214,8 @@ func stripCallerCredentials(r *http.Request) {
 //	409 endpoint_not_running — the endpoint is stopped.
 //
 // The scope check runs before the state check, so a narrowed key learns
-// nothing about other endpoints' state.
+// nothing about other endpoints' state. The video create (POST /v1/videos)
+// uses it unchanged.
 func (s *Server) resolveOrgHostModel(w http.ResponseWriter, r *http.Request, id identity.Identity, model string) (gateway.DedicatedEndpoint, bool) {
 	ep, err := s.orgHosts.resolver.ResolveDedicated(r.Context(), id.OrgID, model)
 	switch {
@@ -269,6 +280,7 @@ func (s *Server) applyDedicatedEndpoint(w http.ResponseWriter, id *identity.Iden
 	id.ServingProfile = ep.ServingProfile
 	id.ServedModel = model
 	id.Upstream = ep.Upstream
+	id.VideoLimits = ep.VideoLimits
 	return true
 }
 
