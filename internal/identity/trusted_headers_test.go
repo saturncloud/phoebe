@@ -48,14 +48,15 @@ func pinnedSet() map[string]struct{} {
 	return set
 }
 
-// TestPinnedFallbackIsExactlyThe15 pins the fallback to the exact
+// TestPinnedFallbackIsExactlyThe17 pins the fallback to the exact
 // pinned names, in the exact pinned order — the set the chart's ConfigMap
 // is supposed to render. Ruling R8 removed the five legacy single-scope
 // quota headers (X-Saturn-Service-Tier, X-Saturn-Rate-Limit-*), taking the
 // R3 set from 18 to 13; the membership-aware group scope envelope
 // (X-Saturn-Group-Scopes, ruled 2026-10-07) takes it from 13 to 14; the
-// serving-profile header takes the current set from 14 to 15.
-func TestPinnedFallbackIsExactlyThe15(t *testing.T) {
+// serving-profile header takes it from 14 to 15; and the org-host mark and
+// endpoint scope (issue #71) take it to 17.
+func TestPinnedFallbackIsExactlyThe17(t *testing.T) {
 	want := []string{
 		"X-Saturn-Gateway",
 		"X-Saturn-Org-Id",
@@ -72,14 +73,16 @@ func TestPinnedFallbackIsExactlyThe15(t *testing.T) {
 		"X-Saturn-Owner-Rate-Limit-Uncached-Prompt-Tokens",
 		"X-Saturn-Owner-Rate-Limit-Generated-Tokens",
 		"X-Saturn-Group-Scopes",
+		"X-Saturn-Org-Host",
+		"X-Saturn-Endpoint-Scope",
 	}
 	if !reflect.DeepEqual(pinnedTrustedHeaders, want) {
-		t.Fatalf("pinnedTrustedHeaders = %v, want the pinned 15 in order %v", pinnedTrustedHeaders, want)
+		t.Fatalf("pinnedTrustedHeaders = %v, want the pinned 17 in order %v", pinnedTrustedHeaders, want)
 	}
 }
 
 // TestLoadTrustedHeadersFallback: unset, empty, whitespace-only, or
-// all-empty-after-split config engages the pinned 15 — never an empty set.
+// all-empty-after-split config engages the pinned 17 — never an empty set.
 func TestLoadTrustedHeadersFallback(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -96,7 +99,7 @@ func TestLoadTrustedHeadersFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withTrustedHeadersEnv(t, tc.value, tc.set)
 			if got := ActiveTrustedHeaders(); !reflect.DeepEqual(got, pinnedSet()) {
-				t.Fatalf("active set = %v, want the pinned 15 %v", got, pinnedSet())
+				t.Fatalf("active set = %v, want the pinned 17 %v", got, pinnedSet())
 			}
 		})
 	}
@@ -294,7 +297,7 @@ func TestLoadTrustedHeadersErrorsWhenServingProfileMissing(t *testing.T) {
 // TestLoadTrustedHeadersNoErrorWhenRequiredHeadersPresent: a configured list
 // containing every required header (in any case) logs nothing at ERROR.
 func TestLoadTrustedHeadersNoErrorWhenRequiredHeadersPresent(t *testing.T) {
-	out := loadTrustedHeadersCapturingErrors(t, "x-saturn-gateway, X-SATURN-SERVING-MODE, X-Saturn-Serving-Profile, X-Saturn-Org-Id, x-saturn-owner-id")
+	out := loadTrustedHeadersCapturingErrors(t, "x-saturn-gateway, X-SATURN-SERVING-MODE, X-Saturn-Serving-Profile, X-Saturn-Org-Id, x-saturn-owner-id, x-saturn-org-host, X-Saturn-Endpoint-Scope")
 	if out != "" {
 		t.Fatalf("unexpected error log for a list with every required header: %q", out)
 	}
@@ -324,7 +327,7 @@ func TestLoadTrustedHeadersErrorsWhenOwnerOrOrgAnchorMissing(t *testing.T) {
 	}
 }
 
-// TestLoadTrustedHeadersNoErrorForPinnedList: the full pinned 15, configured
+// TestLoadTrustedHeadersNoErrorForPinnedList: the full pinned 17, configured
 // explicitly, satisfies every required header and logs nothing at ERROR.
 func TestLoadTrustedHeadersNoErrorForPinnedList(t *testing.T) {
 	out := loadTrustedHeadersCapturingErrors(t, strings.Join(pinnedTrustedHeaders, ","))
@@ -452,6 +455,8 @@ var candidateSaturnHeaders = []string{
 	HeaderOwnerRateLimitUncachedPromptTokens,
 	HeaderOwnerRateLimitGeneratedTokens,
 	HeaderGroupScopes,
+	HeaderOrgHost,
+	HeaderEndpointScope,
 }
 
 // packageSaturnHeaderConstants parses the package's non-test Go files and
