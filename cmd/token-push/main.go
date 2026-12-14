@@ -66,9 +66,7 @@
 //
 //   - HTTPS ONLY. managerURL and -manager-url must be https:// URLs: the
 //     request carries the install's token and usage. Any other scheme, or a
-//     URL without one, is refused at startup (exit 1). The test-only settings
-//     key allowInsecureLocalhostManagerURL allows http to localhost, 127.0.0.1
-//     and ::1, and to no other host; the chart never sets it.
+//     URL without one, is refused at startup (exit 1), whatever the host.
 //
 //   - AUTH = the install's existing customer auth token (SATURN_TOKEN env), sent
 //     as "Authorization: token <t>", the same credential and header as the old
@@ -214,7 +212,7 @@ func runWith(argv []string) int {
 		log.SetLevel(logging.DEBUG)
 	}
 	if *urlFlag != "" {
-		if err := checkManagerURL(*urlFlag, opts.allowInsecureLocalhost); err != nil {
+		if err := checkManagerURL(*urlFlag); err != nil {
 			log.Error.Printf("token-push: -manager-url: %v", err)
 			return exitFatal
 		}

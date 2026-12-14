@@ -180,46 +180,18 @@ func TestLoadConfig_RejectsNonHTTPSManagerURL(t *testing.T) {
 	}
 }
 
-// allowInsecureLocalhostManagerURL exists for tests with a stub manager. It
-// allows http to localhost, 127.0.0.1 and ::1 and nothing else: http to any
-// other host is refused even with the key set.
-func TestLoadConfig_AllowsHTTPLocalhostOnlyWithTheTestFlag(t *testing.T) {
-	const key = "allowInsecureLocalhostManagerURL: true\n"
-	for _, u := range []string{"http://localhost:8080", "http://127.0.0.1:41234/", "http://[::1]:9000", "http://LOCALHOST"} {
-		_, opts, err := loadConfig(settingsFile(t, key+"managerURL: \""+u+"\"\n"))
-		if err != nil || opts.managerURL != u {
-			t.Fatalf("%s with the test key: managerURL %q, err %v; want it accepted", u, opts.managerURL, err)
-		}
-		if err := checkManagerURL(u, false); err == nil {
-			t.Fatalf("%s accepted without the test key", u)
+// There is no exception for http: not for localhost, and not on -manager-url.
+// The run stops before the database is opened.
+func TestLoadConfig_RefusesHTTPEvenForLocalhost(t *testing.T) {
+	for _, u := range []string{"http://localhost:8080", "http://127.0.0.1:41234/", "http://[::1]:9000", "http://example.com"} {
+		if _, _, err := loadConfig(settingsFile(t, "managerURL: \""+u+"\"\n")); err == nil {
+			t.Fatalf("%s accepted; managerURL must be https", u)
 		}
 	}
-	for _, u := range []string{
-		"http://example.com",
-		"http://manager.saturnenterprise.io",
-		"http://127.0.0.2",
-		"http://localhost.example.com",
-		"http://10.0.0.1",
-		"http://[::ffff:127.0.0.1]",
-		"ftp://localhost",
-	} {
-		if _, _, err := loadConfig(settingsFile(t, key+"managerURL: \""+u+"\"\n")); err == nil {
-			t.Fatalf("%s accepted with the test key; it allows loopback http only", u)
-		}
-	}
-	// The key also governs -manager-url: loopback http runs (a fresh install
-	// with no usage exits 0 without sending), http to another host is refused
-	// before the database is opened.
 	t.Setenv(tokenEnv, "tok")
 	t.Setenv("DATABASE_URL", "postgres://phoebe")
-	fresh := newFake()
-	fresh.empty = true
-	opened := useStore(t, fresh, nil)
-	if code := runWith([]string{"-manager-url", "http://127.0.0.1:1", "-f", settingsFile(t, key)}); code != exitOK || !*opened {
-		t.Fatalf("-manager-url http://127.0.0.1:1 with the test key: exit %d (database opened %v), want exitOK", code, *opened)
-	}
-	opened = useStore(t, newFake(), nil)
-	if code := runWith([]string{"-manager-url", "http://example.com", "-f", settingsFile(t, key)}); code != exitFatal || *opened {
-		t.Fatalf("-manager-url http://example.com with the test key: exit %d (database opened %v), want exitFatal before the database", code, *opened)
+	opened := useStore(t, newFake(), nil)
+	if code := runWith([]string{"-manager-url", "http://127.0.0.1:1", "-f", settingsFile(t, "")}); code != exitFatal || *opened {
+		t.Fatalf("-manager-url http://127.0.0.1:1: exit %d (database opened %v), want exitFatal before the database", code, *opened)
 	}
 }

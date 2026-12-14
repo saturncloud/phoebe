@@ -256,10 +256,7 @@ no `DATABASE_URL` at all it exits `0`; with one it cannot read, `1`.
 **The manager URL must be https.** token-push sends the install's token and its
 usage, so `managerURL` (and `-manager-url`) is refused, with exit `1`, unless
 its scheme is `https`: `http`, any other scheme, or a URL without one fails at
-startup with a message that says https is required. The settings key
-`allowInsecureLocalhostManagerURL: true` exists for tests with a stub manager.
-It allows `http` to `localhost`, `127.0.0.1` and `::1` only, never to any other
-host, and the chart never sets it.
+startup with a message that says https is required, whatever the host.
 
 **Blocked egress fails fast.** Connecting to the manager is bounded by 10 s dial
 and 10 s TLS-handshake timeouts (`requestTimeout`, default 60 s, still bounds a

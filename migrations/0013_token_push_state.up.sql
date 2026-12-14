@@ -2,11 +2,11 @@
 --
 -- auto_floor is the first hour accepted by a SCHEDULED token-push run (a run
 -- with no -since/-until). A scheduled run re-sends, without an operator, every
--- hour after auto_floor that has usage and was never accepted. Hours at or
--- before it (usage from before the install was connected, and hours refused or
--- failed before that first acceptance) are sent only by an explicit
--- -since/-until run. An explicit run never writes auto_floor, so a backfill
--- cannot pull older usage into the automatic re-send.
+-- hour after auto_floor that has usage and was never accepted, oldest first.
+-- With what is left of its per-run cap it then back-fills hours before it
+-- (usage from before the install was connected, and hours refused or failed
+-- before that first acceptance), oldest first. Until auto_floor is set, neither
+-- happens. An explicit -since/-until run never writes auto_floor.
 --
 -- Before this table, the floor was min(pushed_hour.window_start), which an
 -- explicit backfill lowered. The backfill below keeps that floor for installs
