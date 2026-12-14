@@ -173,7 +173,14 @@ func (c *Client) once(ctx context.Context, url string, body []byte) (Response, e
 		return Response{}, fmt.Errorf("POST %s: %w", url, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
+	if err != nil {
+		// The connection broke while the answer was arriving: a network error,
+		// so retryable. Reading a truncated body as the manager's answer could
+		// turn a 200 into a malformed response, or an unrelated status into a
+		// refusal.
+		return Response{}, fmt.Errorf("POST %s: status %d: read response: %w", url, resp.StatusCode, err)
+	}
 
 	switch {
 	case resp.StatusCode == http.StatusOK:

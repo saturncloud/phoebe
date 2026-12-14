@@ -96,6 +96,34 @@ func TestPost_RetriesNetworkErrors(t *testing.T) {
 	}
 }
 
+// A connection that breaks while the answer is arriving is a network error:
+// retried, never read as the manager's answer (#107).
+func TestPost_BodyReadErrorIsRetried(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			// Promise more bytes than are sent; the server then closes the
+			// connection and the client's read fails.
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"accepted":`))
+			return
+		}
+		var req Request
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &req)
+		_ = json.NewEncoder(w).Encode(Response{Accepted: int64(len(req.Records)), WindowStart: req.WindowStart, Kinds: req.Kinds})
+	}))
+	t.Cleanup(srv.Close)
+	resp, err := instantClient(srv.URL).Post(context.Background(), validRequest(validRecord(nil)))
+	if err != nil {
+		t.Fatalf("err = %v, want the retry to succeed", err)
+	}
+	if calls != 2 || resp.Accepted != 1 {
+		t.Fatalf("calls=%d accepted=%d, want 2 calls and 1 accepted", calls, resp.Accepted)
+	}
+}
+
 func TestPost_SendsTheInstallCustomerTokenAndJSON(t *testing.T) {
 	var gotAuth, gotType, gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
