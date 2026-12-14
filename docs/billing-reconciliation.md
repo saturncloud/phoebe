@@ -215,6 +215,24 @@ hour, so the run stops at the first one and the next run sends again. A `400`
 without the manager's validation body (a proxy in front of it, for instance) and
 any other 4xx exit `3` every run until fixed.
 
+### An hour the manager stores only in part
+
+Since saturn-aws-manager#354 (Hugo, 2026-12-14, saturn-architecture-docs#94: "manager keeps
+good rows"), the manager no longer refuses a whole hour for one bad record or for a usage kind
+it does not know. It stores the other records, keeps the earlier stored value of each rejected
+one, and lists what it rejected in its 200 answer. token-push then:
+
+- logs `manager stored <hour> only in part: <what was rejected>` at ERROR and exits `3` on the
+  first run that gets that answer for that payload (the Job fails once, with no retry);
+- does not record the hour as accepted, so every later run sends it again, logging a WARN
+  while the answer is unchanged;
+- records the hour in `partial_hour` until the manager stores all of it, then deletes the row.
+
+The manager records the same hour and its billing pass alarms when an install has had an hour
+not fully stored for more than 24 hours. To find the cause, read the rejection in the log or
+`SELECT * FROM partial_hour`: a rejected record means phoebe sent a field the manager's
+contract refuses, and a rejected kind means the manager is older than this phoebe.
+
 ### Sending is not optional
 
 Token Factory usage is always recorded and always sent (Hugo, 2026-11-17).

@@ -30,3 +30,24 @@ CREATE TABLE IF NOT EXISTS refused_hour (
 );
 
 CREATE INDEX IF NOT EXISTS refused_hour_checked_at_ix ON refused_hour (checked_at);
+
+-- partial_hour: written by token-push. An hour the manager answered 200 but
+-- did not fully store: it rejected some records, or a kind it does not know
+-- (saturn-aws-manager#354; Hugo, 2026-12-14, saturn-architecture-docs#94:
+-- "manager keeps good rows"). The manager stored the other records and kept
+-- the earlier value of each rejected one. The hour is not recorded as accepted
+-- (no pushed_hour row), so every run sends it again until the manager stores
+-- all of it; this row only remembers that it was already reported, so the job
+-- fails (exit 3) on the first such run and later runs log a WARN. An accepted
+-- push of the hour deletes the row.
+--
+-- summary          the manager's rejections, in one line
+-- payload_sha256   the request that got them
+CREATE TABLE IF NOT EXISTS partial_hour (
+    window_start      TIMESTAMPTZ NOT NULL,
+    summary           TEXT NOT NULL,
+    payload_sha256    CHAR(64) NOT NULL,
+    first_partial_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_partial_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT partial_hour_pk PRIMARY KEY (window_start)
+);

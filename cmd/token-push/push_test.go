@@ -87,6 +87,7 @@ type fakeStore struct {
 	accepted      map[time.Time]int
 	sentBefore    map[time.Time]bool // hours with a pushed_hour row from an earlier run
 	autoFloor     *time.Time
+	partial       map[time.Time]string // partial_hour: hour -> payload sha
 }
 
 // fakeRefused is one refused_hour row.
@@ -101,7 +102,7 @@ type fakeRefused struct {
 func newFake() *fakeStore {
 	return &fakeStore{rollups: map[time.Time][]rollupRow{}, parked: map[time.Time][]identity{},
 		pushed: map[time.Time][]pushedRow{}, accepted: map[time.Time]int{}, sentBefore: map[time.Time]bool{},
-		refused: map[time.Time]*fakeRefused{}}
+		refused: map[time.Time]*fakeRefused{}, partial: map[time.Time]string{}}
 }
 
 // eligible mirrors the SQL: never accepted and not parked.
@@ -221,10 +222,19 @@ func (f *fakeStore) RecordIntent(_ context.Context, h time.Time, rows []pushedRo
 	}
 	return nil
 }
+func (f *fakeStore) RecordPartial(_ context.Context, h time.Time, _ string, sha string) (bool, error) {
+	delete(f.sentBefore, h)
+	f.accepted[h] = 0
+	newly := f.partial[h] != sha
+	f.partial[h] = sha
+	return newly, nil
+}
+
 func (f *fakeStore) RecordAccepted(_ context.Context, h time.Time, rows []pushedRow, setAutoFloor bool) error {
 	f.pushed[h] = append([]pushedRow(nil), rows...)
 	f.accepted[h]++
 	delete(f.refused, h)
+	delete(f.partial, h)
 	if setAutoFloor && f.autoFloor == nil {
 		hh := h
 		f.autoFloor = &hh
@@ -249,6 +259,69 @@ type recordingManager struct {
 	bodies   [][]byte
 	auth     []string
 	paths    []string
+}
+
+// partialManager answers 200 and rejects the first record of each request
+// for its first `partial` requests, then stores everything (#94: the manager
+// keeps good rows).
+type partialManager struct {
+	mu      sync.Mutex
+	partial int
+	bodies  [][]byte
+}
+
+func (m *partialManager) client(t *testing.T) *meteredusage.Client {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		m.bodies = append(m.bodies, body)
+		n := len(m.bodies)
+		m.mu.Unlock()
+		var req meteredusage.Request
+		_ = json.Unmarshal(body, &req)
+		resp := meteredusage.Response{Accepted: int64(len(req.Records)), WindowStart: req.WindowStart, Kinds: req.Kinds}
+		if n <= m.partial && len(req.Records) > 0 {
+			resp.Accepted--
+			resp.Rejected = []meteredusage.RejectedRecord{{Index: 0, UsageID: req.Records[0].UsageID,
+				Path: "records[0].attributes.serving_mode", Error: "must be one of [shared dedicated]"}}
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(srv.Close)
+	return &meteredusage.Client{BaseURL: srv.URL + "/", Token: "tok-123", HTTP: &http.Client{Timeout: 5 * time.Second},
+		Sleep: func(context.Context, time.Duration) error { return nil }}
+}
+
+// #94 (Hugo, 2026-12-14: "manager keeps good rows"): a 200 that rejects some
+// records is not an acceptance. The hour is recorded as partial and not as
+// accepted, so every run sends it again; the job fails (exit 3) only on the
+// first such run, later runs log a WARN; once the manager stores all of it
+// the hour is accepted and the partial record is cleared.
+func TestPushWindows_AHourStoredOnlyInPartIsResentAndFailsTheJobOnce(t *testing.T) {
+	f := fixtureStore()
+	m := &partialManager{partial: 2}
+	p := newPusher(f, m.client(t))
+	if code := p.pushWindows(context.Background(), []time.Time{win}, now, false); code != exitRejected {
+		t.Fatalf("first partial run: exit %d, want exitRejected (%d)", code, exitRejected)
+	}
+	if f.accepted[win] != 0 || f.partial[win] == "" {
+		t.Fatalf("after a partial answer: accepted %d, partial %q; want not accepted and recorded", f.accepted[win], f.partial[win])
+	}
+	if !f.eligible(win) {
+		t.Fatal("a partially stored hour must stay eligible for the automatic re-send")
+	}
+	if code := p.pushWindows(context.Background(), []time.Time{win}, now, false); code != exitOK {
+		t.Fatalf("second partial run with the same payload: exit %d, want 0 (reported once)", code)
+	}
+	if code := p.pushWindows(context.Background(), []time.Time{win}, now, false); code != exitOK {
+		t.Fatalf("run the manager fully stores: exit %d, want 0", code)
+	}
+	if f.accepted[win] != 1 || f.partial[win] != "" {
+		t.Fatalf("after full acceptance: accepted %d, partial %q; want accepted and cleared", f.accepted[win], f.partial[win])
+	}
+	if len(m.bodies) != 3 {
+		t.Fatalf("%d requests, want 3 (the hour is sent every run until fully stored)", len(m.bodies))
+	}
 }
 
 func (m *recordingManager) server(t *testing.T) *httptest.Server {

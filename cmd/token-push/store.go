@@ -69,6 +69,10 @@ type pushStore interface {
 	// were never accepted (no pushed_hour row) and are not parked (no
 	// refused_hour row). No floor yet: none.
 	UnsentHours(ctx context.Context, before time.Time, limit int) ([]time.Time, error)
+	// RecordPartial records an hour the manager answered 200 without storing
+	// all of it; see pgStore.RecordPartial. It reports whether the hour is
+	// newly partial (false when the same payload was already reported).
+	RecordPartial(ctx context.Context, hour time.Time, summary, payloadSHA256 string) (bool, error)
 	// BackfillHours lists, oldest first and at most limit, the hours BEFORE the
 	// automatic re-send floor that have rated_usage, were never accepted and are
 	// not parked: usage from before the install's first connection, sent by
@@ -390,6 +394,9 @@ func (s pgStore) RecordAccepted(ctx context.Context, hour time.Time, rows []push
 		if _, err := tx.ExecContext(ctx, `DELETE FROM refused_hour WHERE window_start = $1`, hour); err != nil {
 			return fmt.Errorf("unpark accepted hour: %w", err)
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM partial_hour WHERE window_start = $1`, hour); err != nil {
+			return fmt.Errorf("clear partially stored hour: %w", err)
+		}
 		if setAutoFloor {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO token_push_state (auto_floor) VALUES ($1)
 				ON CONFLICT (singleton) DO NOTHING`, hour); err != nil {
@@ -398,4 +405,38 @@ func (s pgStore) RecordAccepted(ctx context.Context, hour time.Time, rows []push
 		}
 		return nil
 	})
+}
+
+// RecordPartial records an hour the manager answered 200 without storing all of
+// it (partial_hour). It keeps the hour's intent rows (the manager holds the
+// stored records and the earlier values of the rejected ones, a subset of
+// them), removes the hour's pushed_hour row so the hour counts as never
+// accepted and every run sends it again, and reports whether the hour is newly
+// partial: false when the same payload was already reported. It never sets
+// the automatic re-send floor: the floor hour itself is never re-sent, so only
+// a full acceptance may become it.
+func (s pgStore) RecordPartial(ctx context.Context, hour time.Time, summary, payloadSHA256 string) (bool, error) {
+	if len(summary) > maxRefusedMessage {
+		summary = summary[:maxRefusedMessage]
+	}
+	newly := false
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pushed_hour WHERE window_start = $1`, hour); err != nil {
+			return fmt.Errorf("unmark partially stored hour: %w", err)
+		}
+		var prev sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT payload_sha256 FROM partial_hour WHERE window_start = $1`, hour).Scan(&prev); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read partially stored hour: %w", err)
+		}
+		newly = !prev.Valid || prev.String != payloadSHA256
+		if _, err := tx.ExecContext(ctx, `INSERT INTO partial_hour (window_start, summary, payload_sha256)
+			VALUES ($1, $2, $3)
+			ON CONFLICT ON CONSTRAINT partial_hour_pk DO UPDATE SET
+				summary = EXCLUDED.summary, payload_sha256 = EXCLUDED.payload_sha256, last_partial_at = now()`,
+			hour, summary, payloadSHA256); err != nil {
+			return fmt.Errorf("record partially stored hour: %w", err)
+		}
+		return nil
+	})
+	return newly, err
 }

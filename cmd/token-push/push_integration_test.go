@@ -612,3 +612,53 @@ func TestIntegration_BackfillSendsPreConnectionUsageOnceSkippingAcceptedAndParke
 		t.Fatalf("auto_floor moved to %s", f)
 	}
 }
+
+// #94 (Hugo, 2026-12-14: "manager keeps good rows"): an hour the manager
+// stored only in part was accepted before, so it had a pushed_hour row. The
+// partial answer removes that row (the hour is sent again like a never-
+// accepted one, after the floor), keeps the intent rows, records partial_hour
+// once per payload, and a later full acceptance clears it.
+func TestIntegration_APartiallyStoredHourIsUnmarkedReSentAndClearedOnAcceptance(t *testing.T) {
+	db := itDB(t, "phoebe_push_partial_it")
+	now := time.Now().UTC().Truncate(time.Hour)
+	floor := now.Add(-10 * time.Hour)
+	h := now.Add(-5 * time.Hour)
+	if _, err := db.Exec(`INSERT INTO token_push_state (auto_floor) VALUES ($1)`, floor); err != nil {
+		t.Fatal(err)
+	}
+	event(t, db, h.Add(time.Minute), itRes1, itOrg1)
+	rate(t, db, h, h.Add(time.Hour))
+	if code := push(t, db, &recordingManager{}, h); code != exitOK {
+		t.Fatalf("first acceptance: exit %d", code)
+	}
+	store := pgStore{db: db}
+	if got, _ := store.UnsentHours(context.Background(), now, maxUnsentHoursPerRun); len(got) != 0 {
+		t.Fatalf("unsent %v after acceptance, want none", got)
+	}
+
+	newly, err := store.RecordPartial(context.Background(), h, "1 record(s) rejected", strings.Repeat("a", 64))
+	if err != nil || !newly {
+		t.Fatalf("first partial: newly %v err %v; want true", newly, err)
+	}
+	if newly, err = store.RecordPartial(context.Background(), h, "1 record(s) rejected", strings.Repeat("a", 64)); err != nil || newly {
+		t.Fatalf("same payload again: newly %v err %v; want false", newly, err)
+	}
+	if newly, err = store.RecordPartial(context.Background(), h, "1 record(s) rejected", strings.Repeat("b", 64)); err != nil || !newly {
+		t.Fatalf("changed payload: newly %v err %v; want true", newly, err)
+	}
+	got, err := store.UnsentHours(context.Background(), now, maxUnsentHoursPerRun)
+	if err != nil || len(got) != 1 || !got[0].Equal(h) {
+		t.Fatalf("unsent %v err %v, want [%s]: a partially stored hour is sent again", got, err, h)
+	}
+	if ever, err := store.HourEverSent(context.Background(), h); err != nil || !ever {
+		t.Fatalf("HourEverSent %v err %v, want true (its intent rows are kept)", ever, err)
+	}
+
+	if code := push(t, db, &recordingManager{}, h); code != exitOK {
+		t.Fatalf("full acceptance: exit %d", code)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM partial_hour`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d partial_hour rows after full acceptance (err %v), want 0", n, err)
+	}
+}

@@ -387,6 +387,25 @@ send:
 		unreachable = 0
 		var rej *meteredusage.RejectedError
 		switch {
+		case err == nil && !resp.FullyAccepted():
+			// The manager stored the good records and kept the earlier value of
+			// each rejected one (saturn-aws-manager#354). The hour is not
+			// recorded as accepted, so every run sends it again until the manager
+			// stores all of it; the job fails only on the first such run.
+			newly, err := p.store.RecordPartial(ctx, h, resp.RejectionSummary(), sum)
+			if err != nil {
+				p.log.Error.Printf("token-push: manager stored %s only in part (%s) and it could not be recorded: %v (the next run re-sends this hour)", plan.req.WindowStart, resp.RejectionSummary(), err)
+				failed++
+				continue
+			}
+			if newly {
+				rejected++
+				p.log.Error.Printf("token-push: manager stored %s only in part: %s. The other records were stored; each rejected one keeps its earlier stored value. Every run sends this hour again until all of it is stored (partial_hour); needs a person",
+					plan.req.WindowStart, resp.RejectionSummary())
+			} else {
+				p.log.Warn.Printf("token-push: manager still stores %s only in part: %s (reported before; partial_hour)",
+					plan.req.WindowStart, resp.RejectionSummary())
+			}
 		case err == nil:
 			if err := p.store.RecordAccepted(ctx, h, plan.sent, !explicit); err != nil {
 				// The manager has the hour; our bookkeeping keeps a superset
