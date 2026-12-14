@@ -28,7 +28,9 @@ with the Atlas schema; they live in phoebe's own database.
   release.
 - **`parked_usage`** — conflicted usage (owner conflict, ambiguous org, ambiguous
   base model or adapter, missing org) parked per (hour, identity, reason) with its
-  token counts. Written by the rater; never pruned. See "Parked usage" in
+  token counts. Written by the rater; never pruned. A row an operator settled
+  by hand (`phoebe-rater -settle-parked`) is resolved and carries `settled_at`,
+  `settled_by` and `settle_reason` (0016). See "Parked usage" in
   docs/billing-reconciliation.md.
 - **`pushed_usage`, `pushed_hour`** — token-push's record of which usage_ids the
   manager holds per hour and when the hour was last accepted.
@@ -69,6 +71,7 @@ golang-migrate up/down pairs, applied in version order:
 | 0013 | `0013_token_push_state.{up,down}.sql` | `token_push_state` (one row: `auto_floor`, the first hour a scheduled token-push run had accepted; scheduled runs re-send never-accepted hours only after it, and explicit `-since/-until` runs never move it). Backfilled from `min(pushed_hour.window_start)` |
 | 0014 | `0014_refused_hour.{up,down}.sql` | `refused_hour` (token-push parks an hour the manager refused for its content, 400/413/422, or that failed local request validation; it is not re-sent until its payload hash changes and does not count against the per-run missed-hour cap; an accepted push deletes the row) |
 | 0015 | `0015_rater_state.{up,down}.sql` | `rater_state` (one row: the rater's one-time catch-up cursor and completion time; the catch-up rates every billing_event hour before the trailing window with no rated_usage or parked_usage row, oldest first, a bounded number per run) |
+| 0016 | `0016_parked_usage_settled.{up,down}.sql` | `settled_at`, `settled_by`, `settle_reason` (nullable) on `parked_usage`: `phoebe-rater -settle-parked` records that an operator settled a parked row by hand (Hugo, 2026-10-27), setting them with `resolved_at` and keeping the row. Expand step. Down drops the columns; settled rows stay resolved, only who and why is lost |
 
 `embed.go` embeds these into the `migrations` package; `cmd/migrate` applies them.
 

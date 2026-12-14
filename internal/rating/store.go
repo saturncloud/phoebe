@@ -3,6 +3,7 @@ package rating
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,9 @@ type Store interface {
 	ParkedHours(ctx context.Context, notBefore time.Time) ([]time.Time, error)
 	// ListParked lists every unresolved parked row, oldest hour first.
 	ListParked(ctx context.Context) ([]Parked, error)
+	// ListSettled lists every parked row that an operator
+	// settled by hand (`phoebe-rater -settle-parked`), oldest hour first.
+	ListSettled(ctx context.Context) ([]Parked, error)
 	// CatchUpState reads the one-time catch-up's progress (rater_state).
 	CatchUpState(ctx context.Context) (CatchUpState, error)
 	// NeverRatedHours lists, oldest first and at most limit, the hours in
@@ -588,7 +592,15 @@ type Parked struct {
 	// 2026-10-27). The hour is never re-aggregated; settle it by hand through
 	// the manager's credit path using this row's counts.
 	RawEventsPruned bool
+	// SettledAt, SettledBy and SettleReason are set on a row an operator
+	// settled by hand (ListSettled only; zero on an unresolved row).
+	SettledAt    time.Time
+	SettledBy    string
+	SettleReason string
 }
+
+// Settled reports whether an operator settled the row by hand.
+func (p Parked) Settled() bool { return !p.SettledAt.IsZero() }
 
 // PrunedMarker is the operator-facing note on a parked row whose raw events
 // are gone, in the -list-parked output and the per-run ERROR line.
@@ -630,9 +642,10 @@ func (s *PostgresStore) ParkedHours(ctx context.Context, notBefore time.Time) ([
 // by default, with no exception for parked usage: Hugo, 2026-10-27), so the
 // hour can never be re-aggregated and the row is settled by hand through the
 // manager's credit path. The row's counts are the remaining record.
-const ListParkedSQL = `SELECT p.window_start, p.auth_id, p.owner_type, p.owner_id, p.resource_id, p.model_id,
+const parkedRowsSQL = `SELECT p.window_start, p.auth_id, p.owner_type, p.owner_id, p.resource_id, p.model_id,
        p.serving_mode, p.reason, p.event_count, p.prompt_tokens, p.cached_tokens, p.completion_tokens,
-       p.first_parked_at, p.last_seen_at, raw.n AS raw_events
+       p.first_parked_at, p.last_seen_at, raw.n AS raw_events,
+       p.settled_at, COALESCE(p.settled_by, ''), COALESCE(p.settle_reason, '')
   FROM parked_usage p
   CROSS JOIN LATERAL (
       SELECT COUNT(*)::bigint AS n
@@ -652,12 +665,28 @@ const ListParkedSQL = `SELECT p.window_start, p.auth_id, p.owner_type, p.owner_i
               ELSE COALESCE(e.user_id, '') = '' AND COALESCE(e.group_id, '') = ''
               END)
   ) raw
- WHERE p.resolved_at IS NULL
+ WHERE %s
  ORDER BY p.window_start, p.auth_id, p.owner_type, p.owner_id, p.resource_id, p.model_id, p.serving_mode, p.reason`
+
+// ListParkedSQL is parkedRowsSQL over the unresolved rows.
+var ListParkedSQL = fmt.Sprintf(parkedRowsSQL, "p.resolved_at IS NULL")
+
+// listSettledSQL is parkedRowsSQL over the rows an operator settled by hand
+// (resolved, with settled_at set). Their raw_events count is shown as is.
+var listSettledSQL = fmt.Sprintf(parkedRowsSQL, "p.resolved_at IS NOT NULL AND p.settled_at IS NOT NULL")
 
 // ListParked implements Store.
 func (s *PostgresStore) ListParked(ctx context.Context) ([]Parked, error) {
-	rows, err := s.db.QueryContext(ctx, ListParkedSQL)
+	return s.listParkedRows(ctx, ListParkedSQL)
+}
+
+// ListSettled implements Store.
+func (s *PostgresStore) ListSettled(ctx context.Context) ([]Parked, error) {
+	return s.listParkedRows(ctx, listSettledSQL)
+}
+
+func (s *PostgresStore) listParkedRows(ctx context.Context, query string) ([]Parked, error) {
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("rating: list parked usage: %w", err)
 	}
@@ -665,14 +694,66 @@ func (s *PostgresStore) ListParked(ctx context.Context) ([]Parked, error) {
 	var out []Parked
 	for rows.Next() {
 		var p Parked
+		var settledAt sql.NullTime
 		if err := rows.Scan(&p.WindowStart, &p.AuthID, &p.OwnerType, &p.OwnerID, &p.ResourceID, &p.ModelID,
 			&p.ServingMode, &p.Reason, &p.EventCount, &p.PromptTokens, &p.CachedTokens, &p.CompletionTokens,
-			&p.FirstParkedAt, &p.LastSeenAt, &p.RawEvents); err != nil {
+			&p.FirstParkedAt, &p.LastSeenAt, &p.RawEvents,
+			&settledAt, &p.SettledBy, &p.SettleReason); err != nil {
 			return nil, fmt.Errorf("rating: scan parked usage: %w", err)
 		}
 		p.WindowStart = p.WindowStart.UTC()
 		p.RawEventsPruned = p.RawEvents < p.EventCount
+		if settledAt.Valid {
+			p.SettledAt = settledAt.Time.UTC()
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// ParkedKey names one parked row by its primary key.
+type ParkedKey struct {
+	WindowStart time.Time
+	AuthID      string
+	OwnerType   string
+	OwnerID     string
+	ResourceID  string
+	ModelID     string
+	ServingMode string
+	Reason      string
+}
+
+// Key returns the row's ParkedKey.
+func (p Parked) Key() ParkedKey {
+	return ParkedKey{WindowStart: p.WindowStart.UTC(), AuthID: p.AuthID, OwnerType: p.OwnerType,
+		OwnerID: p.OwnerID, ResourceID: p.ResourceID, ModelID: p.ModelID, ServingMode: p.ServingMode, Reason: p.Reason}
+}
+
+// ErrParkedRowNotUnresolved: SettleParked found no unresolved row with the key
+// (it was resolved or settled in the meantime, or never existed).
+var ErrParkedRowNotUnresolved = errors.New("rating: no unresolved parked row with that key")
+
+// SettleParked records that an operator settled one unresolved parked row by
+// hand (Hugo, 2026-10-27). It keeps the row and, in one UPDATE, sets
+// resolved_at (the row stops paging, and token-push re-sends the hour without
+// the identity, as for any resolved row) with settled_at, settled_by and
+// settle_reason. The caller decides whether the row may be settled; this only
+// refuses a row that is not unresolved (ErrParkedRowNotUnresolved).
+func (s *PostgresStore) SettleParked(ctx context.Context, k ParkedKey, by, reason string) (time.Time, error) {
+	var at time.Time
+	err := s.db.QueryRowContext(ctx, `UPDATE parked_usage
+		   SET resolved_at = now(), settled_at = now(), settled_by = $9, settle_reason = $10
+		 WHERE window_start = $1 AND auth_id = $2 AND owner_type = $3 AND owner_id = $4
+		   AND resource_id = $5 AND model_id = $6 AND serving_mode = $7 AND reason = $8
+		   AND resolved_at IS NULL
+		RETURNING settled_at`,
+		k.WindowStart.UTC(), k.AuthID, k.OwnerType, k.OwnerID, k.ResourceID, k.ModelID, k.ServingMode, k.Reason,
+		by, reason).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, ErrParkedRowNotUnresolved
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("rating: settle parked row: %w", err)
+	}
+	return at.UTC(), nil
 }
