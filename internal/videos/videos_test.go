@@ -369,6 +369,7 @@ func TestOrgHostHandoffNeedsOrgAndKeyOnly(t *testing.T) {
 		{OrgHost: true, OrgID: "o", AuthID: "a"},
 		{OrgHost: true, OrgID: "o", AuthID: "a", ResourceID: "r"},
 		{OrgHost: true, NoMatch: true, OrgID: "o", AuthID: "a"},
+		{OrgHost: true, ForeignCursor: true, OrgID: "o", AuthID: "a"},
 	} {
 		enc, _ := EncodeHandoff(h)
 		if got, err := decodeHandoff(enc); err != nil || got != h {
@@ -395,6 +396,12 @@ func TestOrgHostHandoffNeedsOrgAndKeyOnly(t *testing.T) {
 	enc, _ := EncodeHandoff(endpoint)
 	if _, err := decodeHandoff(enc); err == nil {
 		t.Error("accepted no_match on an endpoint identity")
+	}
+	// foreign_cursor too (issue #13, a list merged across clusters).
+	endpoint.NoMatch, endpoint.ForeignCursor = false, true
+	enc, _ = EncodeHandoff(endpoint)
+	if _, err := decodeHandoff(enc); err == nil {
+		t.Error("accepted foreign_cursor on an endpoint identity")
 	}
 	// The retired retrieval handoff (issue #13) is refused outright.
 	if _, err := decodeHandoff(base64RawJSON(`{"retrieval":true,"org_id":"o","auth_id":"a","resource_id":"r"}`)); err == nil {

@@ -143,11 +143,18 @@ func (s *Store) GetByID(ctx context.Context, id string) (*Job, error) {
 
 // List returns up to limit+1 of the org's jobs, on the endpoint when
 // resourceID is set or across every endpoint of the org when it is empty (the
-// org host's list, issue #71), ordered by (created_at, id) in order, starting
-// after the job named by after (which must itself be in the same list;
-// otherwise sql.ErrNoRows). The endpoint list reads video_job_list_ix, the
-// org-wide list video_job_org_list_ix (migration 0017_video_jobs).
-func (s *Store) List(ctx context.Context, orgID, resourceID, after string, limit int, asc bool) ([]*Job, error) {
+// org host's list, issue #71), ordered by id in order, starting after the id
+// after. Ids are ULIDs whose first 48 bits are the creation time in
+// milliseconds, compared byte-wise (the column is COLLATE "C"), so the order
+// is creation order and any id is a position in time.
+//
+// Without foreignCursor, after must name a job of the same list (otherwise
+// sql.ErrNoRows). With it, after may be any id, including one held by another
+// cluster (a list merged across clusters, issue #13): it only sets the
+// position, and the query is still limited to the org and the endpoint, so it
+// reveals nothing. The endpoint list reads video_job_list_ix, the org-wide
+// list video_job_org_list_ix (migration 0017_video_jobs).
+func (s *Store) List(ctx context.Context, orgID, resourceID, after string, foreignCursor bool, limit int, asc bool) ([]*Job, error) {
 	if orgID == "" {
 		return nil, nil
 	}
@@ -163,25 +170,20 @@ func (s *Store) List(ctx context.Context, orgID, resourceID, after string, limit
 	}
 	cursor := ""
 	if after != "" {
-		// The cursor must be a job of the same list.
-		var created time.Time
-		var err error
-		if resourceID == "" {
-			err = s.db.QueryRowContext(ctx, `SELECT created_at FROM video_job
-				WHERE id = $1 AND org_id = $2`, after, orgID).Scan(&created)
-		} else {
-			err = s.db.QueryRowContext(ctx, `SELECT created_at FROM video_job
-				WHERE id = $1 AND org_id = $2 AND resource_id = $3`, after, orgID, resourceID).Scan(&created)
+		if !foreignCursor {
+			// The cursor must be a job of the same list.
+			var one int
+			if err := s.db.QueryRowContext(ctx, `SELECT 1 FROM video_job`+scope+
+				fmt.Sprintf(` AND id = $%d`, len(args)+1), append(args, after)...).Scan(&one); err != nil {
+				return nil, err
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, created, after)
-		cursor = fmt.Sprintf(` AND (created_at, id) %s ($%d, $%d)`, cmp, len(args)-1, len(args))
+		args = append(args, after)
+		cursor = fmt.Sprintf(` AND id %s $%d`, cmp, len(args))
 	}
 	args = append(args, limit+1)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM video_job`+scope+cursor+`
-		ORDER BY created_at `+dir+`, id `+dir+fmt.Sprintf(` LIMIT $%d`, len(args)), args...)
+		ORDER BY id `+dir+fmt.Sprintf(` LIMIT $%d`, len(args)), args...)
 	if err != nil {
 		return nil, err
 	}

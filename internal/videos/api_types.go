@@ -2,7 +2,9 @@ package videos
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,62 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string { return e.Message }
+
+// WriteAPIError writes e as the API writes its own errors, for the
+// interceptor when it answers a list itself (a list merged across clusters,
+// internal/proxy/orghost_video_list.go), so the caller cannot tell which
+// side refused.
+func WriteAPIError(w http.ResponseWriter, e *APIError) { writeError(w, e) }
+
+// ErrAfterNotInList is the 400 for an after that names no video of the
+// caller's in this list.
+func ErrAfterNotInList(orgHost bool) *APIError {
+	if orgHost {
+		return badRequest("after", "after names no video of yours in this list")
+	}
+	return badRequest("after", "after names no video of yours on this endpoint")
+}
+
+// ListQuery is a checked GET /v1/videos query.
+type ListQuery struct {
+	Limit int
+	Asc   bool
+	After string
+}
+
+// ParseListQuery checks a GET /v1/videos query: after, limit and order, and,
+// on the org host, model (the interceptor resolves it; it is not read here).
+// phoebe-videos and the interceptor both call it, so a list merged across
+// clusters refuses exactly what one cluster's list refuses.
+func ParseListQuery(q url.Values, orgHost bool) (ListQuery, *APIError) {
+	for k := range q {
+		// model is the org host's filter (our extension); the interceptor has
+		// already resolved it into the handoff.
+		if k != "after" && k != "limit" && k != "order" && !(orgHost && k == "model") {
+			return ListQuery{}, badRequest(k, fmt.Sprintf("unknown query parameter %q", k))
+		}
+	}
+	lq := ListQuery{Limit: 20}
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 100 {
+			return ListQuery{}, badRequest("limit", "limit must be from 1 to 100")
+		}
+		lq.Limit = n
+	}
+	switch q.Get("order") {
+	case "", "desc":
+	case "asc":
+		lq.Asc = true
+	default:
+		return ListQuery{}, badRequest("order", "order must be asc or desc")
+	}
+	lq.After = q.Get("after")
+	if lq.After != "" && !ValidID(lq.After) {
+		return ListQuery{}, badRequest("after", "after must be a video id")
+	}
+	return lq, nil
+}
 
 func badRequest(param, msg string) *APIError {
 	return &APIError{Status: http.StatusBadRequest, Code: "invalid_request", Message: msg, Param: param}

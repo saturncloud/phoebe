@@ -25,7 +25,11 @@
 -- is set; the prompt is erased at the same time. The row itself is deleted 30
 -- days after it was created, like billing_event.
 CREATE TABLE IF NOT EXISTS video_job (
-    id                VARCHAR(40)  NOT NULL PRIMARY KEY,   -- video_<26-char ULID>
+    -- video_<26-char ULID>. COLLATE "C": the list orders and pages by id
+    -- byte by byte, which is creation order (the ULID starts with the time),
+    -- and must match the order phoebe uses when it merges the lists of
+    -- several clusters (issue #13, video on remote clusters).
+    id                VARCHAR(40)  COLLATE "C" NOT NULL PRIMARY KEY,
     org_id            VARCHAR(64)  NOT NULL,
     auth_id           VARCHAR(64)  NOT NULL,
     user_id           VARCHAR(64),
@@ -77,12 +81,13 @@ CREATE TABLE IF NOT EXISTS video_job (
 );
 
 -- GET /v1/videos lists one endpoint's jobs for one org (the model filter, or a
--- key narrowed to one endpoint), newest first, with cursor pagination on
--- (created_at, id).
-CREATE INDEX IF NOT EXISTS video_job_list_ix ON video_job (resource_id, org_id, created_at, id);
+-- key narrowed to one endpoint), newest first, with cursor pagination on id.
+-- The id alone is the cursor, so a cluster can page from an id another
+-- cluster holds (a list merged across clusters, issue #13).
+CREATE INDEX IF NOT EXISTS video_job_list_ix ON video_job (resource_id, org_id, id);
 -- The org host's unfiltered GET /v1/videos lists every video of one org,
--- across its endpoints (pre-reset 0021).
-CREATE INDEX IF NOT EXISTS video_job_org_list_ix ON video_job (org_id, created_at, id);
+-- across its endpoints (pre-reset 0021), by id as above.
+CREATE INDEX IF NOT EXISTS video_job_org_list_ix ON video_job (org_id, id);
 -- The dispatcher and the reaper scan open jobs only.
 CREATE INDEX IF NOT EXISTS video_job_open_ix ON video_job (resource_id, status)
     WHERE status IN ('queued', 'in_progress');

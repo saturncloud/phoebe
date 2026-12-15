@@ -1201,6 +1201,57 @@ func TestOrgHostVideoListAfterFromAnotherOrgIs400(t *testing.T) {
 	}
 }
 
+// TestOrgHostVideoListForeignCursorIsAPositionOnly (issue #13, video on
+// remote clusters): with foreign_cursor, after may be an id this cluster does
+// not hold (one from another cluster's part of a merged list). It sets only a
+// position in time: the page is still this org's videos, and an id of
+// another org's video reveals nothing more than any other id of that time.
+// Without foreign_cursor the same id is a 400.
+func TestOrgHostVideoListForeignCursorIsAPositionOnly(t *testing.T) {
+	h := newHarness(t)
+	ids := h.seedJobs([]struct {
+		org, resource string
+		at            time.Time
+	}{
+		{"org-a", "res-1", h.now}, {"org-a", "res-2", h.now.Add(2 * time.Second)},
+		{"org-b", "res-9", h.now.Add(3 * time.Second)}, {"org-a", "res-1", h.now.Add(4 * time.Second)},
+	})
+	// An id of a video at now+3s held by another cluster.
+	foreign, err := NewID(h.now.Add(3 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict := orgHost("org-a", "")
+	if w := h.do(http.MethodGet, "/v1/videos?after="+foreign, "", strict); w.Code != http.StatusBadRequest {
+		t.Fatalf("a foreign cursor without foreign_cursor: %d %s", w.Code, w.Body)
+	}
+	relaxed := strict
+	relaxed.ForeignCursor = true
+	ids2 := func(p listPage) []string {
+		var out []string
+		for _, o := range p.Data {
+			out = append(out, o.ID)
+		}
+		return out
+	}
+	if got := ids2(h.listPage("/v1/videos?after="+foreign, relaxed)); fmt.Sprint(got) != fmt.Sprint([]string{ids[1], ids[0]}) {
+		t.Fatalf("desc after a foreign id: %v", got)
+	}
+	if got := ids2(h.listPage("/v1/videos?order=asc&after="+foreign, relaxed)); fmt.Sprint(got) != fmt.Sprint([]string{ids[3]}) {
+		t.Fatalf("asc after a foreign id: %v", got)
+	}
+	// Another org's id is a position too, and the page holds only org-a's.
+	if got := ids2(h.listPage("/v1/videos?after="+ids[2], relaxed)); fmt.Sprint(got) != fmt.Sprint([]string{ids[1], ids[0]}) {
+		t.Fatalf("after another org's id: %v", got)
+	}
+	// Still limited to the endpoint for a scoped key.
+	scopedRelaxed := orgHost("org-a", "res-1")
+	scopedRelaxed.ForeignCursor = true
+	if got := ids2(h.listPage("/v1/videos?after="+foreign, scopedRelaxed)); fmt.Sprint(got) != fmt.Sprint([]string{ids[0]}) {
+		t.Fatalf("scoped after a foreign id: %v", got)
+	}
+}
+
 // The org-wide list reads video_job_org_list_ix (migration 0017_video_jobs).
 func TestOrgWideListIndexExists(t *testing.T) {
 	h := newHarness(t)
@@ -1208,7 +1259,7 @@ func TestOrgWideListIndexExists(t *testing.T) {
 	if err := h.db.QueryRow(`SELECT indexdef FROM pg_indexes WHERE indexname = 'video_job_org_list_ix'`).Scan(&def); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(def, "(org_id, created_at, id)") {
+	if !strings.Contains(def, "(org_id, id)") {
 		t.Fatalf("index definition %q", def)
 	}
 }

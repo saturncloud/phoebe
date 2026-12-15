@@ -44,6 +44,15 @@ type Handoff struct {
 	// endpoint of the org; set, only that endpoint's videos (an endpoint-scoped
 	// key, or the list's model filter).
 	OrgHost bool `json:"org_host,omitempty"`
+	// ForeignCursor, on an org-host list only, lets after name a video this
+	// cluster does not hold: the id then only sets a position in time (ids
+	// are ULIDs, ordered by creation time). The interceptor sets it when the
+	// list is one part of a list merged across clusters: on a request another
+	// cluster forwarded here, or on this cluster's own part after it has
+	// checked that after is one of the caller's videos on some cluster
+	// (internal/proxy/orghost_video_list.go). Without it, after must be a
+	// video of the same list on this cluster, or the list is a 400.
+	ForeignCursor bool `json:"foreign_cursor,omitempty"`
 	// NoMatch is set on an org-host list whose model filter names no
 	// endpoint the caller may see: the answer is an empty page, never a 404,
 	// so the filter reveals nothing about which names exist.
@@ -91,8 +100,8 @@ func decodeHandoff(v string) (Handoff, error) {
 		}
 		return h, nil
 	}
-	if h.NoMatch {
-		return h, fmt.Errorf("no_match outside an org-host identity")
+	if h.NoMatch || h.ForeignCursor {
+		return h, fmt.Errorf("no_match or foreign_cursor outside an org-host identity")
 	}
 	if h.OrgID == "" || h.AuthID == "" || h.ResourceID == "" || h.ServedModel == "" ||
 		h.BaseModel == "" || h.Upstream == "" || h.ServingMode != "dedicated" {
@@ -341,48 +350,19 @@ func (a *API) get(w http.ResponseWriter, r *http.Request, id Handoff, jobID stri
 }
 
 func (a *API) list(w http.ResponseWriter, r *http.Request, id Handoff) {
-	q := r.URL.Query()
-	for k := range q {
-		// model is the org host's filter (our extension); the interceptor has
-		// already resolved it into the handoff.
-		if k != "after" && k != "limit" && k != "order" && !(id.OrgHost && k == "model") {
-			writeError(w, badRequest(k, fmt.Sprintf("unknown query parameter %q", k)))
-			return
-		}
-	}
-	limit := 20
-	if v := q.Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 100 {
-			writeError(w, badRequest("limit", "limit must be from 1 to 100"))
-			return
-		}
-		limit = n
-	}
-	order := q.Get("order")
-	if order == "" {
-		order = "desc"
-	}
-	if order != "asc" && order != "desc" {
-		writeError(w, badRequest("order", "order must be asc or desc"))
+	lq, apiErr := ParseListQuery(r.URL.Query(), id.OrgHost)
+	if apiErr != nil {
+		writeError(w, apiErr)
 		return
 	}
-	after := q.Get("after")
-	if after != "" && !ValidID(after) {
-		writeError(w, badRequest("after", "after must be a video id"))
-		return
-	}
+	limit, after := lq.Limit, lq.After
 	var jobs []*Job
 	var err error
 	if !id.NoMatch {
-		jobs, err = a.store.List(r.Context(), id.OrgID, id.ResourceID, after, limit, order == "asc")
+		jobs, err = a.store.List(r.Context(), id.OrgID, id.ResourceID, after, id.ForeignCursor, limit, lq.Asc)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		msg := "after names no video of yours on this endpoint"
-		if id.OrgHost {
-			msg = "after names no video of yours in this list"
-		}
-		writeError(w, badRequest("after", msg))
+		writeError(w, ErrAfterNotInList(id.OrgHost))
 		return
 	}
 	if err != nil {
