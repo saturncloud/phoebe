@@ -82,10 +82,17 @@ func TestIsWakeable(t *testing.T) {
 		t.Fatal("empty serving mode is invalid and must NOT be wakeable")
 	}
 	if isWakeable(identity.Identity{ResourceID: "r1", ServedModel: "m", ServingMode: "dedicated"}) {
-		t.Fatal("dedicated route without a disaggregated profile must NOT be wakeable")
+		t.Fatal("dedicated route without a stamped profile must NOT be wakeable")
 	}
-	if isWakeable(identity.Identity{ResourceID: "r1", ServedModel: "m", ServingMode: "dedicated", ServingProfile: "aggregated"}) {
-		t.Fatal("aggregated dedicated route must NOT be wakeable")
+	if isWakeable(identity.Identity{ResourceID: "r1", ServedModel: "m", ServingMode: "dedicated", ServingProfile: "bogus"}) {
+		t.Fatal("dedicated route with an unknown profile must NOT be wakeable")
+	}
+	// Atlas parks idle aggregated dedicated graphs too (#63, Hugo 2026-12-14).
+	if !isWakeable(identity.Identity{ResourceID: "r1", ServedModel: "m", ServingMode: "dedicated", ServingProfile: "aggregated"}) {
+		t.Fatal("aggregated dedicated route with an authorized resource must be wakeable")
+	}
+	if isWakeable(identity.Identity{ServedModel: "m", ServingMode: "dedicated", ServingProfile: "aggregated"}) {
+		t.Fatal("aggregated dedicated route without a resource id must NOT be wakeable")
 	}
 	if !isWakeable(identity.Identity{ResourceID: "r1", ServedModel: "m", ServingMode: "dedicated", ServingProfile: "disaggregated"}) {
 		t.Fatal("disaggregated dedicated route with an authorized resource must be wakeable")

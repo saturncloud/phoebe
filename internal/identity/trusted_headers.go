@@ -83,7 +83,7 @@ var requiredTrustedHeaders = []struct {
 }{
 	{HeaderGateway, "gateway requests will not be recognized"},
 	{HeaderServingMode, "every header-routed (non-gateway) inference request will be refused with 404 because the serving mode reads as absent (ruling #19)"},
-	{HeaderServingProfile, "dedicated disaggregated requests will bypass cold wake because the serving profile reads as absent"},
+	{HeaderServingProfile, "dedicated requests will bypass cold wake because the serving profile reads as absent"},
 	{HeaderOwnerID, "every shared inference request that carries a contract rate limit (and, with admission enabled, every shared gateway inference request) will be refused with 503 because the quota policy has no owner-id anchor (R7/R8: the legacy service-tier envelope is no longer read)"},
 	{HeaderOrgHost, "org-host requests (<org>-inference.<domain>) will not be recognized and are refused because they carry no route"},
 	{HeaderEndpointScope, "every org-host request will be refused (503), because phoebe cannot tell a key narrowed to one endpoint from an org key without it"},
