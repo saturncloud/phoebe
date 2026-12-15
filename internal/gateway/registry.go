@@ -264,6 +264,57 @@ func (r *RegistryResolver) Resolve(_ context.Context, orgID, model string) (Reso
 	return r.resolveClaimants(orgID, model, claimants), nil
 }
 
+// SharedLister lists the shared models an org can call on the shared host.
+// The RegistryResolver implements it; the deprecated Postgres resolver does
+// not, and a shared host whose resolver does not implement it answers
+// GET /v1/models with 503 (fail closed).
+type SharedLister interface {
+	// ListShared returns the served model names of the org's shared
+	// registrations: one per (org, served name) key, sorted, no duplicates.
+	// It never returns a dedicated row. ErrNotSynced before the first sync.
+	ListShared(ctx context.Context, orgID string) ([]string, error)
+}
+
+var _ SharedLister = (*RegistryResolver)(nil)
+
+// ListShared implements SharedLister from memory. A name is listed when the
+// claimant Resolve would pick for its key (the lowest resource_id) is a
+// shared row, so the list holds exactly the names a shared request of this
+// org resolves and serves. Dedicated endpoint rows live in r.dedicated and
+// are never in byKey; a legacy byKey row with serving_mode "dedicated" is
+// refused by the shared host, so it is left out too.
+//
+// byKey is keyed by (org, name), not by org, so this walks every shared
+// registration under the read lock. That is a few thousand map entries at
+// most, on a discovery call clients make once per session, not per
+// inference request; a second per-org index kept in step with byKey would
+// cost more than it saves.
+func (r *RegistryResolver) ListShared(_ context.Context, orgID string) ([]string, error) {
+	if !r.synced.Load() {
+		return nil, ErrNotSynced
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := []string{}
+	for key, claimants := range r.byKey {
+		if key.org != orgID || len(claimants) == 0 {
+			continue
+		}
+		var winner Resolution
+		first := true
+		for _, res := range claimants {
+			if first || res.ResourceID < winner.ResourceID {
+				winner, first = res, false
+			}
+		}
+		if winner.ServingMode == identity.ServingModeShared {
+			out = append(out, key.model)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // resolveClaimants picks the winner among ConfigMaps claiming one (org, name)
 // key: the lexicographically-lowest resource_id — DETERMINISTIC, so every
 // request (and every phoebe replica) agrees, and a duplicate can never make
