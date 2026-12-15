@@ -282,7 +282,12 @@ var _ SharedLister = (*RegistryResolver)(nil)
 // shared row, so the list holds exactly the names a shared request of this
 // org resolves and serves. Dedicated endpoint rows live in r.dedicated and
 // are never in byKey; a legacy byKey row with serving_mode "dedicated" is
-// refused by the shared host, so it is left out too.
+// refused by the shared host, so it is left out too (the same shared-only
+// filter as the proxy's resolveGateway and orgHostSharedModelExists).
+//
+// A fine-tuned adapter whose ready flag is not true is still listed, like a
+// base model on a parked graph: a request for it wakes the graph and is held
+// until the adapter loads, or gets the retryable 503 adapter_not_loaded.
 //
 // byKey is keyed by (org, name), not by org, so this walks every shared
 // registration under the read lock. That is a few thousand map entries at

@@ -255,9 +255,6 @@ func TestListSharedIsSortedOrgScopedAndDeduplicated(t *testing.T) {
 		// Two registrations of one (org, name) key: listed once.
 		registryCM("tf-model-a2", map[string]string{"served_model_name": "alpha", "resource_id": "tfm-a2"}),
 		registryCM("tf-model-o", map[string]string{"served_model_name": "other", "org_id": "org-2"}),
-		// A legacy byKey row marked dedicated is refused by the shared host,
-		// so it is not listed there.
-		registryCM("tf-model-d", map[string]string{"served_model_name": "legacy-dedicated", "serving_mode": "dedicated"}),
 	)
 	got, err := r.ListShared(context.Background(), "org-1")
 	if err != nil || strings.Join(got, ",") != "alpha,zeta" {
@@ -273,5 +270,31 @@ func TestListSharedNotSyncedFailsClosed(t *testing.T) {
 	r := &RegistryResolver{dedicated: newDedicatedIndex()}
 	if _, err := r.ListShared(context.Background(), "o"); !errors.Is(err, ErrNotSynced) {
 		t.Fatalf("err=%v, want ErrNotSynced", err)
+	}
+}
+
+// A leftover registry entry with serving_mode "dedicated" (no endpoint label,
+// so it sits in the shared index) is refused by the shared host, so it is
+// not listed there.
+func TestListSharedExcludesNonSharedServingMode(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		registryCM("tf-model-s", map[string]string{"served_model_name": "shared-one", "resource_id": "tfm-s"}),
+		registryCM("tf-model-d", map[string]string{"served_model_name": "legacy-dedicated", "resource_id": "tfm-d", "serving_mode": "dedicated"}),
+	)
+	got, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || strings.Join(got, ",") != "shared-one" {
+		t.Fatalf("ListShared = %v (%v), want [shared-one]", got, err)
+	}
+}
+
+// A fine-tuned adapter not yet ready is listed: a request for it wakes the
+// graph or gets the retryable 503 adapter_not_loaded, never a 404.
+func TestListSharedIncludesAdapterNotReady(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		registryCM("tf-model-ft", map[string]string{"served_model_name": "my-ft", "adapter": "ckpt-1", "ready": "false"}),
+	)
+	got, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || strings.Join(got, ",") != "my-ft" {
+		t.Fatalf("ListShared = %v (%v), want [my-ft]", got, err)
 	}
 }
