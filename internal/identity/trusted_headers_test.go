@@ -283,13 +283,13 @@ func TestLoadTrustedHeadersErrorsWhenGatewayMissing(t *testing.T) {
 }
 
 // TestLoadTrustedHeadersErrorsWhenServingProfileMissing reports that an old
-// configured list cannot support dedicated disaggregated cold wake.
+// configured list cannot support dedicated cold wake.
 func TestLoadTrustedHeadersErrorsWhenServingProfileMissing(t *testing.T) {
 	out := loadTrustedHeadersCapturingErrors(t, strings.Join([]string{
 		HeaderGateway, HeaderServingMode, HeaderOrgID, HeaderOwnerID,
 	}, ","))
 	if !strings.Contains(out, "omits "+HeaderServingProfile) ||
-		!strings.Contains(out, "dedicated disaggregated requests will bypass cold wake") {
+		!strings.Contains(out, "dedicated requests will bypass cold wake") {
 		t.Fatalf("error log %q does not flag the missing %s", out, HeaderServingProfile)
 	}
 }

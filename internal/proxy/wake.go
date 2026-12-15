@@ -246,12 +246,17 @@ const dynamoNotReadyBodyMarker = "is not ready to serve requests yet"
 
 // isWakeable reports whether a request is eligible for wake-from-zero. Shared
 // routes are eligible under the established behavior. A dedicated route is
-// eligible only when Atlas explicitly stamps it as disaggregated. Both paths
-// also require the Atlas-authorized resource id and served-model binding that
-// distinguish a parked graph from a model that does not exist.
+// eligible when Atlas explicitly stamps its serving profile: "disaggregated",
+// or "aggregated" now that Atlas also parks aggregated dedicated graphs
+// (saturn-architecture-docs #63, Hugo 2026-12-14). A dedicated route with no
+// stamped profile stays ineligible (a route rendered before the stamp, which
+// Atlas never parks). Both paths also require the Atlas-authorized resource id
+// and served-model binding that distinguish a parked graph from a model that
+// does not exist.
 func isWakeable(id identity.Identity) bool {
+	dedicatedWakeable := id.ServingProfile == "disaggregated" || id.ServingProfile == "aggregated"
 	modeWakeable := id.ServingMode == identity.ServingModeShared ||
-		(id.ServingMode == identity.ServingModeDedicated && id.ServingProfile == "disaggregated")
+		(id.ServingMode == identity.ServingModeDedicated && dedicatedWakeable)
 	return modeWakeable && id.ResourceID != "" && id.ServedModel != ""
 }
 

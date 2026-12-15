@@ -81,10 +81,11 @@ const (
 	// copies the value verbatim; there is no default. The empty string is not a
 	// serving mode anywhere (the 2026-09-29 serving-mode ruling).
 	HeaderServingMode = "X-Saturn-Serving-Mode"
-	// HeaderServingProfile distinguishes the established aggregated dedicated
-	// path from the disaggregated topology whose two pools may be parked at
-	// zero. Atlas stamps it per route; only "disaggregated" enables dedicated
-	// wake probing.
+	// HeaderServingProfile is a dedicated route's topology, "aggregated" or
+	// "disaggregated". Atlas stamps it per route, and either value enables
+	// dedicated wake probing: Atlas parks idle dedicated graphs of both
+	// shapes (saturn-architecture-docs #63). A route without it is never
+	// probed.
 	HeaderServingProfile = "X-Saturn-Serving-Profile"
 
 	// HeaderGateway marks a request that arrived on the TF shared-inference
