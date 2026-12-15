@@ -79,10 +79,24 @@ func orgHostConflictingMarkers(id identity.Identity) bool {
 
 // orgHostForwardedHeader marks a request one entry cluster forwarded to the
 // serving cluster's org host. It is not an X-Saturn-* header, so the edge
-// strip leaves it in place for the serving phoebe to see. A request that
-// carries it is never forwarded again (508): only a cluster's own rows can
-// serve it. A client that sets it only stops its own request from being
-// forwarded.
+// strip leaves it in place for the serving phoebe to see, and any client can
+// set it. It has two effects, and neither gives a client more than its key
+// already allows:
+//
+//   - A request that carries it is never forwarded again (508): only a
+//     cluster's own rows can serve it. A client that sets it only stops its
+//     own request from being forwarded.
+//   - On the org-wide video list (no model=), it lets after name a video this
+//     cluster does not hold, because the list is then one part of a list
+//     another cluster merges (orghost_video_list.go). A client that sets it
+//     can send any id as after. That is safe: the list is still limited to
+//     the host's org (and to the endpoint of a key narrowed to one), and a
+//     foreign id only sets a position in time (ids are ULIDs that start
+//     with the creation time). It answers only this cluster's videos, which
+//     the key may list anyway; it shows nothing about the id itself.
+//
+// Its edge check is unchanged: the serving cluster checks the key and pins
+// the org again, so the marker never stands in for authentication.
 const orgHostForwardedHeader = "Saturn-Org-Host-Forwarded"
 
 // serveOrgHost handles a request marked X-Saturn-Org-Host. It returns true

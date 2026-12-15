@@ -1,21 +1,30 @@
 package proxy
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/saturncloud/phoebe/internal/gateway"
+	"github.com/saturncloud/phoebe/internal/videos"
 )
 
 // localVideoStore stands in for this cluster's phoebe-videos: it holds the
-// ids in have and answers its own 404 for anything else.
+// ids in have and answers its own 404 for anything else. A list answers the
+// ids in list (see fakeVideoList); the handoffs of the lists it answered are
+// kept in lists.
 type localVideoStore struct {
-	mu   sync.Mutex
-	have map[string]bool
-	hits int
+	mu    sync.Mutex
+	have  map[string]bool
+	hits  int
+	list  []string
+	lists []videos.Handoff
 }
 
 const localVideo404 = `{"error":{"message":"video not found","type":"invalid_request_error","code":"not_found","param":null}}`
@@ -24,6 +33,20 @@ func (l *localVideoStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.mu.Lock()
 	l.hits++
 	l.mu.Unlock()
+	if r.URL.Path == "/v1/videos" {
+		var h videos.Handoff
+		raw, _ := base64.RawURLEncoding.DecodeString(r.Header.Get(videos.HeaderHandoff))
+		_ = json.Unmarshal(raw, &h)
+		l.mu.Lock()
+		l.lists = append(l.lists, h)
+		l.mu.Unlock()
+		list := l.list
+		if h.NoMatch {
+			list = nil
+		}
+		fakeVideoList(w, r, list, h.ForeignCursor)
+		return
+	}
 	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/videos/"), "/content")
 	w.Header().Set("Content-Type", "application/json")
 	if !l.have[id] {
@@ -34,19 +57,55 @@ func (l *localVideoStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(`{"object":"video","id":"` + id + `","where":"local"}`))
 }
 
-// remoteCluster stands in for another cluster's org host.
+func (l *localVideoStore) hitCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.hits
+}
+
+// listHandoffs returns the handoffs of the lists answered so far.
+func (l *localVideoStore) listHandoffs() []videos.Handoff {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lists)
+}
+
+func (l *localVideoStore) lastList() videos.Handoff {
+	all := l.listHandoffs()
+	if len(all) == 0 {
+		return videos.Handoff{}
+	}
+	return all[len(all)-1]
+}
+
+// remoteCluster stands in for another cluster's org host. A list answers
+// the ids in list, accepting a foreign after only on a forwarded request
+// without model= (as orghost_video_list.go does); listStatus, when set, is
+// the status of every list answer instead, with a body that is not a list.
 type remoteCluster struct {
-	name    string
-	have    map[string]bool
-	mu      sync.Mutex
-	reqs    []*http.Request
-	content string
+	name       string
+	have       map[string]bool
+	mu         sync.Mutex
+	reqs       []*http.Request
+	content    string
+	list       []string
+	listStatus int
 }
 
 func (c *remoteCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r.Clone(r.Context()))
 	c.mu.Unlock()
+	if r.URL.Path == "/v1/videos" {
+		if c.listStatus != 0 {
+			w.WriteHeader(c.listStatus)
+			_, _ = w.Write([]byte(`{"error":{"message":"broken","code":"internal_error"}}`))
+			return
+		}
+		foreign := r.Header.Get(orgHostForwardedHeader) != "" && !r.URL.Query().Has("model")
+		fakeVideoList(w, r, c.list, foreign)
+		return
+	}
 	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/videos/"), "/content")
 	if !c.have[id] {
 		w.Header().Set("Content-Type", "application/json")
@@ -64,6 +123,43 @@ func (c *remoteCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write([]byte(`{"object":"video","id":"` + id + `","where":"` + c.name + `"}`))
+}
+
+// fakeVideoList answers a list as phoebe-videos does: ids ordered by id,
+// after a cursor that must be one of ids unless foreign is set, cut to limit.
+func fakeVideoList(w http.ResponseWriter, r *http.Request, ids []string, foreign bool) {
+	q := r.URL.Query()
+	lq, apiErr := videos.ParseListQuery(q, true)
+	if apiErr != nil {
+		videos.WriteAPIError(w, apiErr)
+		return
+	}
+	sorted := append([]string(nil), ids...)
+	sort.Strings(sorted)
+	if !lq.Asc {
+		sort.Sort(sort.Reverse(sort.StringSlice(sorted)))
+	}
+	if lq.After != "" && !foreign && !slices.Contains(ids, lq.After) {
+		videos.WriteAPIError(w, videos.ErrAfterNotInList(true))
+		return
+	}
+	var page []json.RawMessage
+	for _, id := range sorted {
+		if lq.After != "" && ((lq.Asc && id <= lq.After) || (!lq.Asc && id >= lq.After)) {
+			continue
+		}
+		page = append(page, json.RawMessage(`{"object":"video","id":"`+id+`"}`))
+	}
+	hasMore := len(page) > lq.Limit
+	if hasMore {
+		page = page[:lq.Limit]
+	}
+	if page == nil {
+		page = []json.RawMessage{}
+	}
+	body := map[string]any{"object": "list", "data": page, "has_more": hasMore}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func (c *remoteCluster) count() int {
@@ -206,17 +302,6 @@ func TestOrgHostVideoScopedKeyReachesOnlyItsEndpointsCluster(t *testing.T) {
 	rr = serveOrgHost(srv, scoped(orgHostVideoRequest(http.MethodGet, "/v1/videos/video_x", ""), "res-l"))
 	if rr.Code != http.StatusNotFound || a.count() != 0 || b.count() != 1 {
 		t.Fatalf("scoped to a local endpoint: %d a=%d b=%d", rr.Code, a.count(), b.count())
-	}
-}
-
-func TestOrgHostVideoListIsNotForwarded(t *testing.T) {
-	local := &localVideoStore{have: map[string]bool{}}
-	a := &remoteCluster{name: "a", have: map[string]bool{}}
-	b := &remoteCluster{name: "b", have: map[string]bool{}}
-	srv := videoForwardSetup(t, local, a, b)
-	_ = serveOrgHost(srv, orgHostVideoRequest(http.MethodGet, "/v1/videos", ""))
-	if a.count()+b.count() != 0 {
-		t.Fatalf("the list must stay this cluster's: a=%d b=%d", a.count(), b.count())
 	}
 }
 

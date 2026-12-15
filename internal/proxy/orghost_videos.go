@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/saturncloud/phoebe/internal/gateway"
 	"github.com/saturncloud/phoebe/internal/identity"
 	"github.com/saturncloud/phoebe/internal/videos"
 )
@@ -45,13 +44,14 @@ import (
 // runs on that cluster), because the forward targets come from registry rows
 // (orghost_video_forward.go).
 //
-// Other clusters: a create whose endpoint runs on another cluster is
-// forwarded to that cluster's org host (forwardOrgHost), which checks the key
-// again and runs the job there. Reads, downloads and deletes of one video are
-// forwarded the same way when this cluster does not hold it, as design
-// section 6 says (orghost_video_forward.go). Only the org-wide list answers
-// from this cluster's phoebe-videos alone: design section 6 defers merging
-// per-cluster lists (video generation runs on one cluster today).
+// Other clusters (issue #13, video generation on remote clusters): a create
+// whose endpoint runs on another cluster is forwarded to that cluster's org
+// host (forwardOrgHost), which checks the key again and runs the job there.
+// Reads, downloads and deletes of one video are forwarded the same way when
+// this cluster does not hold it, as design section 6 says
+// (orghost_video_forward.go). The list is forwarded to the serving cluster
+// for a model= of another cluster, and otherwise merged across every
+// cluster that may hold the org's videos (orghost_video_list.go).
 
 var (
 	orgHostVideoNotFound   = clientError{Message: "Not found.", Type: "invalid_request_error", Code: "not_found"}
@@ -135,43 +135,10 @@ func (s *Server) serveOrgHostVideos(w http.ResponseWriter, r *http.Request, id i
 		s.serveOrgHostVideoByID(w, r, id, requestID, scope, local, alreadyForwarded)
 		return
 	}
-	// Video generation off here: checked after the create branch, because a
-	// create for an endpoint on another cluster is forwarded whatever this
-	// cluster runs.
-	if s.videos == nil {
-		refuse("video generation is not enabled on this phoebe (videos.serviceUrl / PHOEBE_VIDEOS_TOKEN)")
-		return
-	}
-	{
-		models := r.URL.Query()["model"]
-		if len(models) > 1 {
-			writeClientError(w, requestID, http.StatusBadRequest, orgHostVideoModelTwice)
-			return
-		}
-		if len(models) == 1 {
-			// The filter reveals nothing: a name no dedicated endpoint of the
-			// org has, and another endpoint's name for an endpoint-scoped
-			// key, both list nothing, exactly like an endpoint with no
-			// videos.
-			ep, err := s.orgHosts.resolver.ResolveDedicated(r.Context(), id.OrgID, models[0])
-			switch {
-			case errors.Is(err, gateway.ErrNotFound) || (err == nil && (ep.OrgID != id.OrgID || ep.ResourceID == "")):
-				h.ResourceID, h.NoMatch = "", true
-			case err != nil:
-				s.log.Error.Printf("videos: org-host list filter request_id=%s org_id=%s: %v", requestID, id.OrgID, err)
-				writeClientError(w, requestID, http.StatusServiceUnavailable, orgHostUnavailable)
-				return
-			case scope != "" && ep.ResourceID != scope:
-				h.ResourceID, h.NoMatch = "", true
-			default:
-				h.ResourceID = ep.ResourceID
-			}
-		}
-	}
-	// The list: the org's videos on this cluster, restricted to the scoped
-	// endpoint for an endpoint-scoped key. No endpoint is bound, so the
-	// request's metrics carry no endpoint label.
-	s.handOffVideo(w, r, requestID, h)
+	// The list: across every cluster that may hold the org's videos
+	// (orghost_video_list.go). No endpoint is bound, so the request's
+	// metrics carry no endpoint label.
+	s.serveOrgHostVideoList(w, r, id, requestID, scope, h, alreadyForwarded)
 }
 
 // orgHostVideoCreate resolves a create's body model to one of the org's

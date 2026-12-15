@@ -463,15 +463,21 @@ func TestOrgHostVideoFailsClosed(t *testing.T) {
 	if len(backend.reqs) != 0 {
 		t.Errorf("%d refused requests reached phoebe-videos", len(backend.reqs))
 	}
-	// Video generation off on this phoebe: reads and creates are 404.
+	// Video generation off on this phoebe: a read and a create of a local
+	// endpoint are 404. The list answers from the other clusters alone
+	// (issue #13, video on remote clusters); with none, it is an empty page.
 	off := newOrgHostTestServer(t, nil, &fakeTierResolver{dedicated: testOrgHostVideoRows()}, nil)
 	for _, req := range []*http.Request{
-		orgHostVideoRequest(http.MethodGet, "/v1/videos", ""),
+		orgHostVideoRequest(http.MethodGet, "/v1/videos/"+testVideoID, ""),
 		orgHostVideoRequest(http.MethodPost, "/v1/videos", `{"model":"my-wan","prompt":"x"}`),
 	} {
 		if rr := serveOrgHost(off, req); rr.Code != 404 {
 			t.Errorf("videos off: %d %s", rr.Code, rr.Body)
 		}
+	}
+	if rr := serveOrgHost(off, orgHostVideoRequest(http.MethodGet, "/v1/videos", "")); rr.Code != 200 ||
+		strings.TrimSpace(rr.Body.String()) != `{"data":[],"first_id":null,"has_more":false,"last_id":null,"object":"list"}` {
+		t.Errorf("videos off, list: %d %s", rr.Code, rr.Body)
 	}
 }
 

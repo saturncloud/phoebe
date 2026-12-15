@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/saturncloud/phoebe/internal/gateway"
 	"github.com/saturncloud/phoebe/internal/identity"
@@ -24,8 +25,7 @@ import (
 // be. The serving cluster checks the key and the org again, so another org's
 // id is a 404 there too. A request that was already forwarded here is never
 // forwarded again. An endpoint-scoped key reaches only its own endpoint's
-// cluster. The org-wide list stays this cluster's only (design section 6
-// defers merging per-cluster lists).
+// cluster. The list is answered across clusters too (orghost_video_list.go).
 //
 // The other clusters are found from this org's registry rows: the distinct
 // forward_url of its dedicated video endpoints (non-empty video_limits) that
@@ -124,10 +124,10 @@ func (c *missCapture) replay() {
 	_, _ = c.w.Write(c.body.Bytes())
 }
 
-// videoForwardTargets returns the rows to forward a by-id video request to,
+// videoClusterTargets returns the rows to forward a by-id video request to,
 // one per distinct forward_url, in a fixed order. scope is the endpoint a
 // narrowed key is limited to ("" for none).
-func (s *Server) videoForwardTargets(r *http.Request, id identity.Identity, scope string) ([]gateway.DedicatedEndpoint, error) {
+func (s *Server) videoClusterTargets(r *http.Request, id identity.Identity, scope string) ([]gateway.DedicatedEndpoint, error) {
 	rows, err := s.orgHosts.resolver.ListDedicated(r.Context(), id.OrgID)
 	if err != nil {
 		return nil, err
@@ -178,7 +178,7 @@ func (s *Server) serveOrgHostVideoByID(w http.ResponseWriter, r *http.Request, i
 		notFound()
 		return
 	}
-	targets, err := s.videoForwardTargets(r, id, scope)
+	targets, err := s.videoClusterTargets(r, id, scope)
 	if err != nil {
 		s.log.Error.Printf("videos: org-host retrieval targets request_id=%s org_id=%s: %v", requestID, id.OrgID, err)
 		notFound()
@@ -195,6 +195,14 @@ func (s *Server) serveOrgHostVideoByID(w http.ResponseWriter, r *http.Request, i
 	}
 	r.Body = http.NoBody
 	r.ContentLength = 0
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/content") {
+		// A download of a stored file is the one request exempt from
+		// protection.maxStreamDuration (handOffVideo). When this cluster has
+		// no phoebe-videos, handOffVideo never ran, so the forwarded
+		// download is exempted here; otherwise a large file served from
+		// another cluster would be cut on this one.
+		exemptFromMaxStreamDuration(r.Context())
+	}
 	for _, ep := range targets {
 		attempt := newMissCapture(w)
 		s.forwardOrgHost(attempt, r, id, ep, false)
