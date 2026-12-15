@@ -483,6 +483,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if id.Gateway {
+		// GET /v1/models (issue #109) is answered here, from the registry,
+		// before the inference-only gate below; every other method on it
+		// keeps that gate's 404 (serveGatewayModels).
+		if pathCanonical && routePath == "/v1/models" {
+			s.serveGatewayModels(w, r, id)
+			return
+		}
 		if !pathCanonical || !gatewayRequestAllowed(r.Method, routePath) {
 			s.log.Warn.Printf("gateway: refusing route outside public inference surface method=%s raw_path=%q canonical=%v org_id=%q",
 				r.Method, r.URL.RawPath, pathCanonical, id.OrgID)

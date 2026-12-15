@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,5 +228,73 @@ func TestDedicatedTwoRowsOfOneEndpointResolve(t *testing.T) {
 	ep, err := r.ResolveDedicated(context.Background(), "org-1", "my-endpoint")
 	if err != nil || ep.ResourceID != "dep-a" {
 		t.Fatalf("ep=%+v err=%v", ep, err)
+	}
+}
+
+// ListShared and ListDedicated see only their own tier: a dedicated row is
+// never a listed shared model and a shared row never a listed endpoint.
+func TestListSharedAndListDedicatedNeverCross(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		dedicatedCM("tf-endpoint-dep-1", map[string]string{"served_model_name": "dedicated-a"}),
+		registryCM("tf-model-1", map[string]string{"served_model_name": "shared-b"}),
+	)
+	shared, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || len(shared) != 1 || shared[0] != "shared-b" {
+		t.Fatalf("ListShared = %v (%v), want [shared-b]", shared, err)
+	}
+	rows, err := r.ListDedicated(context.Background(), "org-1")
+	if err != nil || len(rows) != 1 || rows[0].Name != "dedicated-a" {
+		t.Fatalf("ListDedicated = %+v (%v), want [dedicated-a]", rows, err)
+	}
+}
+
+func TestListSharedIsSortedOrgScopedAndDeduplicated(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		registryCM("tf-model-z", map[string]string{"served_model_name": "zeta", "resource_id": "tfm-z"}),
+		registryCM("tf-model-a", map[string]string{"served_model_name": "alpha", "resource_id": "tfm-a"}),
+		// Two registrations of one (org, name) key: listed once.
+		registryCM("tf-model-a2", map[string]string{"served_model_name": "alpha", "resource_id": "tfm-a2"}),
+		registryCM("tf-model-o", map[string]string{"served_model_name": "other", "org_id": "org-2"}),
+	)
+	got, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || strings.Join(got, ",") != "alpha,zeta" {
+		t.Fatalf("ListShared = %v (%v), want [alpha zeta]", got, err)
+	}
+	empty, err := r.ListShared(context.Background(), "org-3")
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("ListShared(no rows) = %#v (%v), want empty non-nil", empty, err)
+	}
+}
+
+func TestListSharedNotSyncedFailsClosed(t *testing.T) {
+	r := &RegistryResolver{dedicated: newDedicatedIndex()}
+	if _, err := r.ListShared(context.Background(), "o"); !errors.Is(err, ErrNotSynced) {
+		t.Fatalf("err=%v, want ErrNotSynced", err)
+	}
+}
+
+// A leftover registry entry with serving_mode "dedicated" (no endpoint label,
+// so it sits in the shared index) is refused by the shared host, so it is
+// not listed there.
+func TestListSharedExcludesNonSharedServingMode(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		registryCM("tf-model-s", map[string]string{"served_model_name": "shared-one", "resource_id": "tfm-s"}),
+		registryCM("tf-model-d", map[string]string{"served_model_name": "legacy-dedicated", "resource_id": "tfm-d", "serving_mode": "dedicated"}),
+	)
+	got, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || strings.Join(got, ",") != "shared-one" {
+		t.Fatalf("ListShared = %v (%v), want [shared-one]", got, err)
+	}
+}
+
+// A fine-tuned adapter not yet ready is listed: a request for it wakes the
+// graph or gets the retryable 503 adapter_not_loaded, never a 404.
+func TestListSharedIncludesAdapterNotReady(t *testing.T) {
+	r, _, _ := startedRegistry(t,
+		registryCM("tf-model-ft", map[string]string{"served_model_name": "my-ft", "adapter": "ckpt-1", "ready": "false"}),
+	)
+	got, err := r.ListShared(context.Background(), "org-1")
+	if err != nil || strings.Join(got, ",") != "my-ft" {
+		t.Fatalf("ListShared = %v (%v), want [my-ft]", got, err)
 	}
 }

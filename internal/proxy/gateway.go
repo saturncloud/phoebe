@@ -24,6 +24,11 @@ type gatewayRoute struct {
 	// gateway.port otherwise. A func field so tests can point resolved
 	// requests at a live httptest backend.
 	upstreamFor func(graphK8sName string, port int) string
+	// shared lists the org's shared models for the shared host's
+	// GET /v1/models (serveGatewayModels). nil when the resolver does not
+	// implement gateway.SharedLister (the deprecated Postgres resolver): the
+	// list then answers 503.
+	shared gateway.SharedLister
 }
 
 // graphCapacitySource is the per-graph admission capacity Atlas publishes in
@@ -67,8 +72,10 @@ func (s *Server) WithGateway(resolver gateway.Resolver, namespace string, port i
 	if source, ok := resolver.(graphCapacityPairSource); ok {
 		s.graphCapacityPair = source
 	}
+	shared, _ := resolver.(gateway.SharedLister)
 	s.gateway = &gatewayRoute{
 		resolver: resolver,
+		shared:   shared,
 		upstreamFor: func(graphK8sName string, resolvedPort int) string {
 			p := resolvedPort
 			if p <= 0 {
@@ -294,4 +301,65 @@ func (s *Server) wakerSupports(id identity.Identity) bool {
 		ServedModel:  id.ServedModel,
 		ServingMode:  id.ServingMode,
 	})
+}
+
+// serveGatewayModels answers /v1/models on the shared host (issue #109)
+// from the served-model registry: the served names of the caller org's
+// shared endpoints, one entry each, sorted, in the org host's list shape.
+// These are exactly the models a shared request of this org resolves; a
+// model the org has no shared endpoint for, another org's endpoint, and
+// every dedicated endpoint (those are listed on the org host) are left out.
+// Nothing is forwarded, so no engine's graph-wide list can leak, no graph
+// is woken, and nothing is metered.
+//
+//	GET     200 list; 503 gateway not configured, registry not synced or
+//	        no lister; 403 no org (edge contract broken).
+//	OPTIONS 204, answered locally like every gateway preflight; 403 no org.
+//	other   404 Unknown path, as before this route existed.
+func (s *Server) serveGatewayModels(w http.ResponseWriter, r *http.Request, id identity.Identity) {
+	requestID := r.Header.Get(requestIDHeader)
+	switch r.Method {
+	case http.MethodGet:
+	case http.MethodOptions:
+		if id.OrgID == "" {
+			writeClientError(w, "", http.StatusForbidden, gatewayForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		s.log.Warn.Printf("gateway: refusing route outside public inference surface method=%s raw_path=%q org_id=%q",
+			r.Method, r.URL.RawPath, id.OrgID)
+		writeClientError(w, "", http.StatusNotFound, gatewayUnknownPath)
+		return
+	}
+	if s.gateway == nil {
+		s.log.Error.Printf("gateway: refusing model list: gateway resolution is not configured on this interceptor org_id=%q request_id=%q",
+			id.OrgID, requestID)
+		writeClientError(w, "", http.StatusServiceUnavailable, gatewayNotConfigured)
+		return
+	}
+	if id.OrgID == "" {
+		s.log.Warn.Printf("gateway: refusing model list with no %s (edge contract broken) request_id=%q",
+			identity.HeaderOrgID, requestID)
+		writeClientError(w, "", http.StatusForbidden, gatewayForbidden)
+		return
+	}
+	if s.gateway.shared == nil {
+		s.log.Error.Printf("gateway: refusing model list: the gateway resolver cannot list shared models org_id=%s request_id=%q",
+			id.OrgID, requestID)
+		writeClientError(w, "", http.StatusServiceUnavailable, gatewayUnavailable)
+		return
+	}
+	names, err := s.gateway.shared.ListShared(r.Context(), id.OrgID)
+	if err != nil {
+		s.log.Error.Printf("gateway: model list failed org_id=%s request_id=%q: %v", id.OrgID, requestID, err)
+		writeClientError(w, "", http.StatusServiceUnavailable, gatewayUnavailable)
+		return
+	}
+	data := make([]listedModel, 0, len(names))
+	for _, name := range names {
+		data = append(data, listedModel{ID: name, Object: "model", OwnedBy: "organization"})
+	}
+	writeModelList(w, data)
 }

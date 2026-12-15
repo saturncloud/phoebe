@@ -272,8 +272,11 @@ func (s *Server) applyDedicatedEndpoint(w http.ResponseWriter, id *identity.Iden
 	return true
 }
 
-// orgHostModel is one entry of the org host's GET /v1/models.
-type orgHostModel struct {
+// listedModel is one entry of the GET /v1/models list phoebe answers itself,
+// on the org host (serveOrgHostModels) and the shared host
+// (serveGatewayModels). Both hosts write the same shape through
+// writeModelList.
+type listedModel struct {
 	ID      string `json:"id"`
 	Object  string `json:"object"`
 	Created int64  `json:"created"`
@@ -292,7 +295,7 @@ func (s *Server) serveOrgHostModels(w http.ResponseWriter, r *http.Request, id i
 		writeClientError(w, "", http.StatusServiceUnavailable, orgHostUnavailable)
 		return
 	}
-	data := make([]orgHostModel, 0, len(rows))
+	data := make([]listedModel, 0, len(rows))
 	for _, ep := range rows {
 		if ep.State != gateway.EndpointStateRunning {
 			continue
@@ -300,7 +303,16 @@ func (s *Server) serveOrgHostModels(w http.ResponseWriter, r *http.Request, id i
 		if id.EndpointScopePresent && ep.ResourceID != id.EndpointScope {
 			continue
 		}
-		data = append(data, orgHostModel{ID: ep.Name, Object: "model", OwnedBy: "organization"})
+		data = append(data, listedModel{ID: ep.Name, Object: "model", OwnedBy: "organization"})
+	}
+	writeModelList(w, data)
+}
+
+// writeModelList writes a 200 OpenAI model list: {"object":"list","data":[...]}.
+// A nil or empty data writes "data":[] (never null).
+func writeModelList(w http.ResponseWriter, data []listedModel) {
+	if data == nil {
+		data = []listedModel{}
 	}
 	body, _ := json.Marshal(map[string]any{"object": "list", "data": data})
 	h := w.Header()
