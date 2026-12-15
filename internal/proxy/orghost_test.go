@@ -29,6 +29,20 @@ type fakeTierResolver struct {
 	shared    map[[2]string]gateway.Resolution
 	dedicated []gateway.DedicatedEndpoint
 	err       error
+	// videoClusters is each org's video-clusters entry; videoClustersErr,
+	// when set, is ListVideoClusters' error.
+	videoClusters    map[string][]gateway.VideoCluster
+	videoClustersErr error
+}
+
+func (f *fakeTierResolver) ListVideoClusters(_ context.Context, org string) ([]gateway.VideoCluster, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.videoClustersErr != nil {
+		return nil, f.videoClustersErr
+	}
+	return f.videoClusters[org], nil
 }
 
 func (f *fakeTierResolver) Resolve(_ context.Context, org, model string) (gateway.Resolution, error) {

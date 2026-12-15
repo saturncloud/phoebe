@@ -89,6 +89,11 @@ type DedicatedResolver interface {
 	// ListDedicated returns every dedicated endpoint row of the org, sorted by
 	// name. ErrNotSynced before the first sync.
 	ListDedicated(ctx context.Context, orgID string) ([]DedicatedEndpoint, error)
+	// ListVideoClusters returns the other clusters that may hold the org's
+	// videos, from its video-clusters entry (videoclusters.go); none when it
+	// has no entry. ErrNotSynced before the first sync; an error when the
+	// org's entry is invalid.
+	ListVideoClusters(ctx context.Context, orgID string) ([]VideoCluster, error)
 }
 
 var _ DedicatedResolver = (*RegistryResolver)(nil)

@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -305,21 +307,114 @@ func TestOrgHostVideoScopedKeyReachesOnlyItsEndpointsCluster(t *testing.T) {
 	}
 }
 
-// TestOrgHostVideoOfADeletedEndpointOnAnotherClusterIs404 pins the one gap in
-// issue #13 decision 2 (stated in Contracts): the other clusters to ask are
-// found from the org's registry rows, so once an endpoint served on another
-// cluster is deleted, a key narrowed to it gets 404 for its videos there, and
-// no other cluster is asked. (An org-wide key still finds them while another
-// of the org's video endpoints runs on that cluster; with none left, it gets
-// 404 too.)
-func TestOrgHostVideoOfADeletedEndpointOnAnotherClusterIs404(t *testing.T) {
+// withVideoClustersEntry gives org-1 a video-clusters entry naming the
+// clusters in urls (name -> forward_url).
+func withVideoClustersEntry(srv *Server, org string, urls map[string]string) {
+	f := srv.orgHosts.resolver.(*fakeTierResolver)
+	if f.videoClusters == nil {
+		f.videoClusters = map[string][]gateway.VideoCluster{}
+	}
+	for name, u := range urls {
+		f.videoClusters[org] = append(f.videoClusters[org], gateway.VideoCluster{Cluster: name, ForwardURL: u})
+	}
+}
+
+// TestOrgHostVideoOfADeletedEndpointOnAnotherClusterIsFoundThroughTheVideoClustersEntry
+// replaces TestOrgHostVideoOfADeletedEndpointOnAnotherClusterIs404 (issue
+// #13, video generation on remote clusters, Revision F4). Once an endpoint
+// served on another cluster is deleted, no endpoint row points there; the
+// org's video-clusters entry still does, so its video is found: for a key
+// narrowed to the deleted endpoint, and for an org key when no endpoint of the
+// org runs on that cluster any more. The download and the delete reach it
+// too.
+func TestOrgHostVideoOfADeletedEndpointOnAnotherClusterIsFoundThroughTheVideoClustersEntry(t *testing.T) {
 	local := &localVideoStore{have: map[string]bool{}}
-	a := &remoteCluster{name: "a", have: map[string]bool{"video_gone": true}}
-	b := &remoteCluster{name: "b", have: map[string]bool{"video_gone": true}}
+	a := &remoteCluster{name: "a", have: map[string]bool{}}
+	b := &remoteCluster{name: "b", have: map[string]bool{}}
 	srv := videoForwardSetup(t, local, a, b)
-	// "res-deleted" has no row: it ran on another cluster and was deleted.
+	// Cluster c serves no endpoint of org-1 any more; it still holds a video
+	// of the deleted endpoint res-deleted.
+	c := &remoteCluster{name: "c", have: map[string]bool{"video_gone": true}, content: "GONEBYTES"}
+	srvC := httptest.NewTLSServer(c)
+	t.Cleanup(srvC.Close)
+	withVideoClustersEntry(srv, "org-1", map[string]string{"spoke-c": srvC.URL})
+
 	rr := serveOrgHost(srv, scoped(orgHostVideoRequest(http.MethodGet, "/v1/videos/video_gone", ""), "res-deleted"))
-	if rr.Code != http.StatusNotFound || a.count()+b.count() != 0 {
-		t.Fatalf("scoped to a deleted remote endpoint: %d %s a=%d b=%d", rr.Code, rr.Body, a.count(), b.count())
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"where":"c"`) {
+		t.Fatalf("scoped to the deleted endpoint: %d %s", rr.Code, rr.Body)
+	}
+	// A key narrowed to the deleted endpoint is sent only to the entry's
+	// clusters, not to clusters that serve other endpoints of the org.
+	if a.count()+b.count() != 0 {
+		t.Fatalf("a key narrowed to the deleted endpoint asked a=%d b=%d", a.count(), b.count())
+	}
+	rr = serveOrgHost(srv, orgHostVideoRequest(http.MethodGet, "/v1/videos/video_gone", ""))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"where":"c"`) {
+		t.Fatalf("org key: %d %s", rr.Code, rr.Body)
+	}
+	got := c.reqs[0]
+	if got.Header.Get("Authorization") != "Bearer sk-test" || got.Header.Get(orgHostForwardedHeader) == "" {
+		t.Fatalf("forward to the entry's cluster: %v", got.Header)
+	}
+	rr = serveOrgHost(srv, scoped(orgHostVideoRequest(http.MethodGet, "/v1/videos/video_gone/content", ""), "res-deleted"))
+	if rr.Code != http.StatusOK || rr.Body.String() != "GONEBYTES" {
+		t.Fatalf("content: %d %q", rr.Code, rr.Body)
+	}
+	rr = serveOrgHost(srv, scoped(orgHostVideoRequest(http.MethodDelete, "/v1/videos/video_gone", ""), "res-deleted"))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete: %d %s", rr.Code, rr.Body)
+	}
+	// A key narrowed to an endpoint that still has a row asks only its
+	// endpoint's cluster, never the entry's.
+	before := c.count()
+	_ = serveOrgHost(srv, scoped(orgHostVideoRequest(http.MethodGet, "/v1/videos/video_gone", ""), "res-b"))
+	if c.count() != before {
+		t.Fatal("a key narrowed to a live endpoint was sent to the entry's cluster")
+	}
+	// Another org's entry is never used for this org.
+	other := videoForwardSetup(t, &localVideoStore{have: map[string]bool{}}, &remoteCluster{name: "a"}, &remoteCluster{name: "b"})
+	withVideoClustersEntry(other, "org-2", map[string]string{"spoke-c": srvC.URL})
+	before = c.count()
+	if rr := serveOrgHost(other, orgHostVideoRequest(http.MethodGet, "/v1/videos/video_gone", "")); rr.Code != http.StatusNotFound || c.count() != before {
+		t.Fatalf("org-2's entry used for org-1: %d c=%d", rr.Code, c.count()-before)
+	}
+}
+
+// TestOrgHostVideoListIncludesTheVideoClustersEntry: the org-wide list asks
+// the clusters in the org's video-clusters entry as well as those of its live
+// endpoints, each once. An entry that cannot be read fails the list closed
+// (503), never a page that may miss videos.
+func TestOrgHostVideoListIncludesTheVideoClustersEntry(t *testing.T) {
+	ids := testVideoIDs(t, 4)
+	local := &localVideoStore{have: map[string]bool{}, list: []string{ids[0]}}
+	a := &remoteCluster{name: "a", have: map[string]bool{}, list: []string{ids[1]}}
+	b := &remoteCluster{name: "b", have: map[string]bool{}, list: []string{ids[2]}}
+	srv := videoForwardSetup(t, local, a, b)
+	c := &remoteCluster{name: "c", have: map[string]bool{}, list: []string{ids[3]}}
+	srvC := httptest.NewTLSServer(c)
+	t.Cleanup(srvC.Close)
+	rows, _ := srv.orgHosts.resolver.ListDedicated(context.Background(), "org-1")
+	var urlB string
+	for _, r := range rows {
+		if r.Cluster == "spoke-b" {
+			urlB = r.ForwardURL
+		}
+	}
+	// b is in the entry and has live rows: asked once.
+	withVideoClustersEntry(srv, "org-1", map[string]string{"spoke-c": srvC.URL, "spoke-b": urlB})
+	p := decodeListPage(t, serveOrgHost(srv, orgHostVideoRequest(http.MethodGet, "/v1/videos", "")))
+	var got []string
+	for _, d := range p.Data {
+		got = append(got, d.ID)
+	}
+	if want := []string{ids[3], ids[2], ids[1], ids[0]}; !slices.Equal(got, want) {
+		t.Fatalf("list with the entry: %v want %v", got, want)
+	}
+	if len(forwardedLists(b)) != 1 || len(forwardedLists(c)) != 1 {
+		t.Fatalf("each cluster asked once: b=%d c=%d", len(forwardedLists(b)), len(forwardedLists(c)))
+	}
+	srv.orgHosts.resolver.(*fakeTierResolver).videoClustersErr = errors.New("entry invalid")
+	if rr := serveOrgHost(srv, orgHostVideoRequest(http.MethodGet, "/v1/videos", "")); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unreadable entry: %d %s", rr.Code, rr.Body)
 	}
 }

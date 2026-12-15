@@ -38,11 +38,9 @@ import (
 // deletes only the videos that endpoint made: phoebe-videos looks a by-id
 // call up under (org, scope), so another endpoint's video is a 404, even in
 // the same org. The by-id lookup needs no registry row, so a scoped key keeps
-// reaching its endpoint's videos after the endpoint stops or is deleted. One
-// gap: a deleted endpoint's video stored on ANOTHER cluster is a 404 for a
-// key narrowed to it (and for an org key once no video endpoint of the org
-// runs on that cluster), because the forward targets come from registry rows
-// (orghost_video_forward.go).
+// reaching its endpoint's videos after the endpoint stops or is deleted, on
+// this cluster and, through the org's video-clusters entry, on the cluster
+// that ran it (orghost_video_forward.go, videoClusterTargets).
 //
 // Other clusters (issue #13, video generation on remote clusters): a create
 // whose endpoint runs on another cluster is forwarded to that cluster's org

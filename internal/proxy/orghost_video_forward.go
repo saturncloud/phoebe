@@ -27,10 +27,10 @@ import (
 // forwarded again. An endpoint-scoped key reaches only its own endpoint's
 // cluster. The list is answered across clusters too (orghost_video_list.go).
 //
-// The other clusters are found from this org's registry rows: the distinct
-// forward_url of its dedicated video endpoints (non-empty video_limits) that
-// run elsewhere. A video whose endpoint was deleted and that lives on another
-// cluster cannot be found this way (its row is gone); it is a 404.
+// The other clusters are found from this org's live endpoint rows and its
+// video-clusters entry (videoClusterTargets), so a video whose endpoint was
+// deleted is still found on the cluster that holds it, until its files
+// expire.
 
 // maxVideoBodyCapture bounds how much of a 404 answer is kept to replay it.
 const maxVideoBodyCapture = 64 << 10
@@ -124,9 +124,25 @@ func (c *missCapture) replay() {
 	_, _ = c.w.Write(c.body.Bytes())
 }
 
-// videoClusterTargets returns the rows to forward a by-id video request to,
-// one per distinct forward_url, in a fixed order. scope is the endpoint a
-// narrowed key is limited to ("" for none).
+// videoClusterTargets returns the other clusters to ask for the org's videos,
+// one per distinct forward_url, in a fixed order, as rows forwardOrgHost
+// takes. scope is the endpoint a narrowed key is limited to ("" for none).
+//
+// They come from two places (issue #13, video generation on remote
+// clusters, Revision F4):
+//   - the org's live endpoint rows: the forward_url of each dedicated video
+//     endpoint (non-empty video_limits) served on another cluster;
+//   - the org's video-clusters entry (gateway/videoclusters.go): the other
+//     clusters that may still hold the org's video files, whether or not
+//     the endpoint that made them still exists.
+//
+// A key narrowed to an endpoint that still has a row reaches only that
+// endpoint's cluster (none when it is served here): all of the endpoint's
+// videos are there. A key narrowed to an endpoint with no row (deleted) is
+// sent to every cluster in the entry; each checks the key's scope again, so
+// it still reads only its own endpoint's videos. An org key is sent only to
+// clusters that serve or recently served the org's video endpoints, never to
+// every cluster of the install.
 func (s *Server) videoClusterTargets(r *http.Request, id identity.Identity, scope string) ([]gateway.DedicatedEndpoint, error) {
 	rows, err := s.orgHosts.resolver.ListDedicated(r.Context(), id.OrgID)
 	if err != nil {
@@ -134,8 +150,15 @@ func (s *Server) videoClusterTargets(r *http.Request, id identity.Identity, scop
 	}
 	seen := map[string]bool{}
 	var out []gateway.DedicatedEndpoint
+	scopeHasRow := false
 	for _, row := range rows {
-		if row.OrgID != id.OrgID || row.VideoLimits == "" || !row.Forwards() {
+		if row.OrgID != id.OrgID {
+			continue
+		}
+		if scope != "" && row.ResourceID == scope {
+			scopeHasRow = true
+		}
+		if row.VideoLimits == "" || !row.Forwards() {
 			continue
 		}
 		if scope != "" && row.ResourceID != scope {
@@ -146,6 +169,19 @@ func (s *Server) videoClusterTargets(r *http.Request, id identity.Identity, scop
 		}
 		seen[row.ForwardURL] = true
 		out = append(out, row)
+	}
+	if !scopeHasRow {
+		clusters, err := s.orgHosts.resolver.ListVideoClusters(r.Context(), id.OrgID)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range clusters {
+			if seen[c.ForwardURL] {
+				continue
+			}
+			seen[c.ForwardURL] = true
+			out = append(out, gateway.DedicatedEndpoint{OrgID: id.OrgID, ForwardURL: c.ForwardURL, Cluster: c.Cluster})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ForwardURL < out[j].ForwardURL })
 	return out, nil
