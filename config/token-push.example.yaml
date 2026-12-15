@@ -13,7 +13,10 @@
 debug: false
 
 # Base URL of the manager. The endpoint path (/customer/metered-usage) is appended
-# automatically. Override with -manager-url.
+# automatically. Override with -manager-url. It must be https (the request carries
+# the install's token); any other scheme is refused at startup. "" means the
+# install is not connected (air-gapped): usage stays recorded and is sent once a
+# URL is set.
 managerURL: "https://manager.internal.svc.cluster.local"
 
 # How many complete trailing hours each run re-sends (the settle horizon). Matches

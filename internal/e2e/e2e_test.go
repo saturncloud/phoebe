@@ -166,6 +166,8 @@ func newHarness(t *testing.T, schema string) *harness {
 	mustExec(t, db, readMigration(t, "0011_rated_usage_quantities_only.up.sql"))
 	// 0012: parked_usage, pushed_usage, pushed_hour.
 	mustExec(t, db, readMigration(t, "0012_parked_and_pushed_usage.up.sql"))
+	// 0016: the settled_* columns on parked_usage, which the rater reads.
+	mustExec(t, db, readMigration(t, "0016_parked_usage_settled.up.sql"))
 
 	mr, err := miniredis.Run()
 	if err != nil {

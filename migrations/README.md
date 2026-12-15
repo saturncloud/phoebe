@@ -28,10 +28,19 @@ with the Atlas schema; they live in phoebe's own database.
   release.
 - **`parked_usage`** — conflicted usage (owner conflict, ambiguous org, ambiguous
   base model or adapter, missing org) parked per (hour, identity, reason) with its
-  token counts. Written by the rater; never pruned. See "Parked usage" in
+  token counts. Written by the rater; never pruned. A row an operator settled
+  by hand (`phoebe-rater -settle-parked`) is resolved and carries `settled_at`,
+  `settled_by` and `settle_reason` (0016). See "Parked usage" in
   docs/billing-reconciliation.md.
 - **`pushed_usage`, `pushed_hour`** — token-push's record of which usage_ids the
   manager holds per hour and when the hour was last accepted.
+- **`token_push_state`** — one row: `auto_floor`, the first hour accepted by a
+  scheduled token-push run. Scheduled runs re-send never-accepted hours only
+  after it; explicit `-since/-until` runs never change it.
+- **`rater_state`** — one row: the rater's one-time catch-up of billing_event
+  hours that were never rated (an install that ran with the rater suspended).
+  `catchup_cursor` is the last hour it rated; `catchup_completed_at` is set when
+  nothing is left, after which the rater rates only its trailing window.
 - **`io_log`** — optional, sampled, short-retention request/response body capture
   (M5 I/O logging). Written by the interceptor's iolog sink; OFF by default.
   `cmd/prune` enforces the short retention: rows older than 7 days on `created_at`
@@ -59,6 +68,10 @@ golang-migrate up/down pairs, applied in version order:
 | 0010 | `0010_rated_usage_identity.{up,down}.sql` | `rated_usage` attributes `base_model`, `adapter`, `price_key` (usage identity) |
 | 0011 | `0011_rated_usage_quantities_only.{up,down}.sql` | `rated_usage` money columns become nullable with no `$0` default (expand step: the aggregator writes NULL; dropped one release later) |
 | 0012 | `0012_parked_and_pushed_usage.{up,down}.sql` | `parked_usage` (conflicted usage parked per identity-hour by the rater, never pruned), `pushed_usage` and `pushed_hour` (what token-push last had accepted per hour, for `held` and re-sending resolved hours). Down refuses while unresolved parked rows exist |
+| 0013 | `0013_token_push_state.{up,down}.sql` | `token_push_state` (one row: `auto_floor`, the first hour a scheduled token-push run had accepted; scheduled runs re-send never-accepted hours only after it, and explicit `-since/-until` runs never move it). Backfilled from `min(pushed_hour.window_start)` |
+| 0014 | `0014_refused_hour.{up,down}.sql` | `refused_hour` (token-push parks an hour the manager refused for its content, 400/413/422, or that failed local request validation; it is not re-sent until its payload hash changes and does not count against the per-run missed-hour cap; an accepted push deletes the row), and `partial_hour` (an hour the manager answered 200 without storing all of it, saturn-architecture-docs#94: the hour is not recorded as accepted and is sent again every run; the row only remembers that the job already failed for that payload; an accepted push deletes it) |
+| 0015 | `0015_rater_state.{up,down}.sql` | `rater_state` (one row: the rater's one-time catch-up cursor and completion time; the catch-up rates every billing_event hour before the trailing window with no rated_usage or parked_usage row, oldest first, a bounded number per run) |
+| 0016 | `0016_parked_usage_settled.{up,down}.sql` | `settled_at`, `settled_by`, `settle_reason` (nullable) on `parked_usage`: `phoebe-rater -settle-parked` records that an operator settled a parked row by hand (Hugo, 2026-10-27), setting them with `resolved_at` and keeping the row. Expand step. Down drops the columns; settled rows stay resolved, only who and why is lost |
 
 `embed.go` embeds these into the `migrations` package; `cmd/migrate` applies them.
 
