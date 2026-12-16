@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -355,5 +356,80 @@ func TestOrgHostVideoContentForwardedFromAnEntryWithoutPhoebeVideosOutlivesMaxSt
 	rr = serveOrgHost(srv, orgHostVideoRequest(http.MethodGet, "/v1/videos/"+testVideoID, ""))
 	if rr.Code == http.StatusOK && time.Since(start) >= 3*limit {
 		t.Fatalf("a forwarded read outlived maxStreamDuration: %d after %v", rr.Code, time.Since(start))
+	}
+}
+
+// truncatedListServer answers every request with a 200 that promises more
+// body than it sends, then drops the connection, so the reverse proxy's copy
+// of the body fails.
+func truncatedListServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"object\":\"list\",\"data\":[")
+		_ = buf.Flush()
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestOrgHostVideoListPartWhoseBodyBreaksOffIsA502NotACrash: when a part's
+// upstream drops the connection mid-body, httputil.ReverseProxy panics with
+// http.ErrAbortHandler inside the merged list's goroutine (the request
+// context carries http.ServerContextKey, as on a real server). The panic is
+// recovered there and the whole list is a 502, for a remote cluster's part
+// and for this cluster's phoebe-videos part alike; the process survives.
+func TestOrgHostVideoListPartWhoseBodyBreaksOffIsA502NotACrash(t *testing.T) {
+	ids := testVideoIDs(t, 3)
+	for _, broken := range []string{"remote cluster", "this cluster"} {
+		t.Run(broken, func(t *testing.T) {
+			local := &localVideoStore{have: map[string]bool{}, list: []string{ids[0]}}
+			a := &remoteCluster{name: "a", have: map[string]bool{}, list: []string{ids[1]}}
+			b := &remoteCluster{name: "b", have: map[string]bool{}, list: []string{ids[2]}}
+			srv := videoForwardSetup(t, local, a, b)
+			bad := truncatedListServer(t)
+			if broken == "remote cluster" {
+				rows, _ := srv.orgHosts.resolver.ListDedicated(context.Background(), "org-1")
+				for i := range rows {
+					if rows[i].Cluster == "spoke-b" {
+						rows[i].ForwardURL = bad.URL
+					}
+				}
+				srv.orgHosts.resolver = &fakeTierResolver{dedicated: rows}
+			} else {
+				plain := httptest.NewServer(bad.Config.Handler)
+				t.Cleanup(plain.Close)
+				var err error
+				if srv, err = srv.WithVideos(plain.URL, "shared-token"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Serve through a real http.Server so the request context carries
+			// http.ServerContextKey, which makes ReverseProxy panic on a copy
+			// error.
+			front := httptest.NewServer(srv.Handler())
+			t.Cleanup(front.Close)
+			req := orgHostVideoRequest(http.MethodGet, "/v1/videos", "")
+			out, err := http.NewRequest(http.MethodGet, front.URL+"/v1/videos", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out.Header = req.Header.Clone()
+			out.Host = req.Host
+			resp, err := front.Client().Do(out)
+			if err != nil {
+				t.Fatalf("list with a broken part: %v", err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusBadGateway || strings.Contains(string(body), `"object":"list"`) {
+				t.Fatalf("list with a broken part (%s): %d %s", broken, resp.StatusCode, body)
+			}
+		})
 	}
 }
