@@ -795,7 +795,7 @@ func TestDedicatedWakeTargetsRequestedAllowListMember(t *testing.T) {
 // forward — the readiness sanitizer and model-list filters reduce the cold
 // upstream response — and must never call the waker: a monitoring probe must
 // not trigger a 0->1 scale of a cold base. Without this test, deleting
-// inferenceRequestPathAllowed(routePath) from the wake condition leaves the
+// taskInferencePathAllowed(id.Task, routePath) from the wake condition leaves the
 // whole suite green while cold control probes scale the graph.
 func TestWakeSkippedOnControlRoutes(t *testing.T) {
 	backend := &coldToWarmBackend{} // stays cold
