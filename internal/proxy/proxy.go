@@ -466,13 +466,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// rather than authorized as one string and forwarded as another (see
 	// canonicalRequestPath).
 	routePath, pathCanonical := canonicalRequestPath(r.URL)
-	// Only an inference request does engine work that can be billed. Control
-	// routes (GET/HEAD /health, /live, /v1/models[/<id>]) and OPTIONS
-	// preflights are forwarded but write no billing row: a successful one
-	// carries no usage block, and the rater rightly reads a successful
-	// attempt without usage as unbilled work (UNEXPLAINED MISSING-USAGE).
-	metered := r.Method == http.MethodPost && inferenceRequestPathAllowed(routePath)
-
 	// ORG HOST (issue #71): <label>-inference.<domain>, one org's dedicated
 	// endpoints. Checked FIRST, so an org-host mark together with any other
 	// route's mark is refused rather than handled as the other route.
@@ -490,6 +483,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		writeClientError(w, "", http.StatusForbidden, orgHostConflictingRoute)
 		return
 	}
+	// Only an inference request does engine work that can be billed. Control
+	// routes (GET/HEAD /health, /live, /v1/models[/<id>]) and OPTIONS
+	// preflights are forwarded but write no billing row: a successful one
+	// carries no usage block, and the rater rightly reads a successful
+	// attempt without usage as unbilled work (UNEXPLAINED MISSING-USAGE).
+	// Computed after the org-host step, which is the only place id.Task is
+	// set: a rerank endpoint's POST /v1/rerank is metered like embeddings.
+	metered := r.Method == http.MethodPost && taskInferencePathAllowed(id.Task, routePath)
 
 	if id.Gateway {
 		// GET /v1/models (issue #109) is answered here, from the registry,
@@ -699,7 +700,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		case id.ServedModel != "":
-			allowed = allowed && boundRequestAllowed(r.Method, routePath, id.ServedModel)
+			allowed = allowed && boundRequestAllowed(r.Method, routePath, id.ServedModel, id.Task)
 		case id.ServingMode == identity.ServingModeShared:
 			// Shared route with no injected allow-list: there is nothing to
 			// bind the request-body model= against, so model= could select any
@@ -769,7 +770,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// stream_options. Control routes and rejected requests never need their body
 	// read for this purpose.
 	var clientUsage streamUsagePreference
-	if r.Method == http.MethodPost && inferenceRequestPathAllowed(routePath) {
+	if r.Method == http.MethodPost && taskInferencePathAllowed(id.Task, routePath) {
 		clientUsage, err = clientRequestedStreamUsage(r)
 		if err != nil {
 			s.logRequestBodyError("read streaming usage preference", requestID, err)
@@ -791,6 +792,8 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var admitted *admission.Lease
 	var responseCaptureInstalled atomic.Bool
 	responseCaptureDone := make(chan struct{})
+	// The shared surface only: id.Task is never set on a shared request, and
+	// rerank is not in inferenceRequestPathAllowed, so it never reaches here.
 	if id.ServingMode == identity.ServingModeShared && inferenceRequestPathAllowed(routePath) {
 		sharedLane := admissionLaneForIdentity(s.settings.Admission, id)
 		// Admission's fail-closed checks run whenever an admitter exists (an
@@ -1082,7 +1085,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// recognized cold response is suppressed; after a bounded wake, the request
 	// is retried once. Successful responses remain streaming because the
 	// transport buffers only candidate 404/503 responses.
-	if s.wakeEnabled(id) && inferenceRequestPathAllowed(routePath) {
+	if s.wakeEnabled(id) && taskInferencePathAllowed(id.Task, routePath) {
 		// A wake route forwards through wakeUpstreamTransport, not the
 		// upstreamTransport newUpstreamProxy set: it has the same connection
 		// pool and also the short dial timeout, so a frontend that drops the
@@ -1094,7 +1097,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// a retryable 503 instead of Dynamo's 404 (coldunavailable.go). The model
 	// binding above has already accepted the request's model.
 	var coldTransport *coldUnavailableRoundTripper
-	if wakeTransport == nil && s.coldUnavailableEligible(id, r.Method) && inferenceRequestPathAllowed(routePath) {
+	if wakeTransport == nil && s.coldUnavailableEligible(id, r.Method) && taskInferencePathAllowed(id.Task, routePath) {
 		base := rp.Transport
 		if base == nil {
 			base = http.DefaultTransport

@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/saturncloud/phoebe/internal/gateway"
 )
 
 // authorizedModelDiscoveryPath validates Dynamo's graph-wide per-model GET
@@ -40,12 +42,12 @@ func authorizedModelDiscoveryPath(path, servedModelAllowList string) (discovery,
 // reach the Dynamo frontend, whose framework answers preflight with an Allow
 // header enumerating a graph-wide admin route's methods: the exact disclosure
 // the GET/HEAD gates below close, re-opened by one method.
-func boundRequestAllowed(method, path, servedModelAllowList string) bool {
-	if method == "OPTIONS" {
-		return inferenceRequestPathAllowed(path)
-	}
-	if method == "POST" {
-		return inferenceRequestPathAllowed(path)
+//
+// task is the identity's Task: empty on every per-resource route (no route
+// stamps it), set only on the org host from the endpoint's registry row.
+func boundRequestAllowed(method, path, servedModelAllowList, task string) bool {
+	if method == "OPTIONS" || method == "POST" {
+		return taskInferencePathAllowed(task, path)
 	}
 	if method != "GET" && method != "HEAD" {
 		return false
@@ -118,6 +120,39 @@ func inferenceRequestPathAllowed(path string) bool {
 	default:
 		return false
 	}
+}
+
+// rerankPath is the rerank API (#66 part 2; route name approved 11-28). It is
+// deliberately NOT in inferenceRequestPathAllowed: that function is also the
+// gate of the shared gateway, shared routes, unbound routes and shared
+// admission, and rerank is served on dedicated endpoints only. It opens only
+// through taskInferencePathAllowed, for an org-host request whose registry
+// row says task "rerank". The response's top-level usage (prompt_tokens,
+// total_tokens) is the same block embeddings carry, so metering is unchanged.
+const rerankPath = "/v1/rerank"
+
+// taskInferencePathAllowed is the inference surface of a request whose
+// endpoint serves task (identity.Task). An endpoint serves its own task's
+// path only where that is known: a rerank endpoint serves POST /v1/rerank and
+// nothing else, and no other task serves /v1/rerank. Every other task,
+// including the empty task of a row written before the task key existed and
+// of every non-org-host request, keeps the chat, completions and embeddings
+// surface it had before (a video endpoint is refused before this, by its
+// video_limits).
+func taskInferencePathAllowed(task, path string) bool {
+	if task == gateway.TaskRerank {
+		return path == rerankPath
+	}
+	return inferenceRequestPathAllowed(path)
+}
+
+// orgHostInferencePath is the org host's path gate BEFORE the endpoint is
+// resolved: any path some task may serve. serveOrgHost checks the resolved
+// row's task against the path (taskInferencePathAllowed) before forwarding
+// or proxying, so this only decides "unknown path" versus "resolve the model
+// first".
+func orgHostInferencePath(path string) bool {
+	return path == rerankPath || inferenceRequestPathAllowed(path)
 }
 
 // gatewayRequestAllowed is narrower than the bound-resource surface because a

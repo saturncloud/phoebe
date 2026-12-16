@@ -74,7 +74,7 @@ var endpointScopeRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 func orgHostConflictingMarkers(id identity.Identity) bool {
 	return id.Gateway || id.Upstream != "" || id.ResourceID != "" ||
 		id.ServedModel != "" || id.ServingMode != "" || id.ServingProfile != "" ||
-		id.VideoLimits != "" || id.BaseModel != "" || id.Adapter != "" || id.ResourceType != ""
+		id.VideoLimits != "" || id.Task != "" || id.BaseModel != "" || id.Adapter != "" || id.ResourceType != ""
 }
 
 // orgHostForwardedHeader marks a request one entry cluster forwarded to the
@@ -148,7 +148,7 @@ func (s *Server) serveOrgHost(w http.ResponseWriter, r *http.Request, id *identi
 		s.serveOrgHostModels(w, r, *id)
 		return false
 	}
-	if !inferenceRequestPathAllowed(routePath) {
+	if !orgHostInferencePath(routePath) {
 		writeClientError(w, "", http.StatusNotFound, orgHostUnknownPath)
 		return false
 	}
@@ -185,6 +185,14 @@ func (s *Server) serveOrgHost(w http.ResponseWriter, r *http.Request, id *identi
 	if ep.VideoLimits != "" {
 		// A video endpoint serves the video API only.
 		writeClientError(w, "", http.StatusNotFound, orgHostVideoEndpointOnly)
+		return false
+	}
+	if !taskInferencePathAllowed(ep.Task, routePath) {
+		// An endpoint serves its own task's path only (#66 part 2). Checked
+		// before the forward, so an entry cluster never sends another
+		// cluster a path the endpoint does not serve; the serving cluster
+		// checks its own row again.
+		writeClientError(w, "", http.StatusNotFound, orgHostWrongTaskPath(ep.Task))
 		return false
 	}
 	if ep.Forwards() {
@@ -295,6 +303,7 @@ func (s *Server) applyDedicatedEndpoint(w http.ResponseWriter, id *identity.Iden
 	id.ServedModel = model
 	id.Upstream = ep.Upstream
 	id.VideoLimits = ep.VideoLimits
+	id.Task = ep.Task
 	return true
 }
 

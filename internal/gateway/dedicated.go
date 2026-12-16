@@ -38,6 +38,18 @@ import (
 //	                                   and forward_url is set.
 //	           serving_profile       — as X-Saturn-Serving-Profile
 //	           video_limits          — compact JSON, or empty (chat endpoint)
+//	           task                  — the catalog task the endpoint serves:
+//	                                   "chat" | "embedding" | "video_generation"
+//	                                   | "rerank", or empty/absent (a row
+//	                                   written before #66 part 2). Any other
+//	                                   value refuses the row. Only "rerank"
+//	                                   changes which paths the org host opens
+//	                                   (POST /v1/rerank and nothing else);
+//	                                   every other value keeps the chat,
+//	                                   completions and embeddings paths.
+//	                                   A forwarding copy must carry the same
+//	                                   task as the serving row, because the
+//	                                   entry cluster gates the path on it.
 //	           state                 — "running" | "stopped" (required)
 //	           cluster               — the serving cluster's name (informational)
 //	           org_host_url          — https://<label>-inference.<install domain>/v1,
@@ -56,6 +68,29 @@ const (
 	EndpointStateStopped = "stopped"
 )
 
+// Tasks a dedicated row's task key may name (Atlas's catalog task,
+// pdc/models/model_catalog.py TASKS). TaskUnspecified is a row written before
+// the key existed; it serves what every row served before (#66 part 2).
+const (
+	TaskUnspecified     = ""
+	TaskChat            = "chat"
+	TaskEmbedding       = "embedding"
+	TaskVideoGeneration = "video_generation"
+	TaskRerank          = "rerank"
+)
+
+// knownTask reports whether task is a value phoebe knows how to route. An
+// unknown task is a newer Atlas than this phoebe: the row is refused rather
+// than served on a guessed set of paths.
+func knownTask(task string) bool {
+	switch task {
+	case TaskUnspecified, TaskChat, TaskEmbedding, TaskVideoGeneration, TaskRerank:
+		return true
+	default:
+		return false
+	}
+}
+
 // DedicatedEndpoint is one dedicated endpoint's registry row.
 type DedicatedEndpoint struct {
 	OrgID          string
@@ -68,6 +103,7 @@ type DedicatedEndpoint struct {
 	ForwardURL     string // https://host; empty on the serving cluster's row
 	ServingProfile string
 	VideoLimits    string
+	Task           string // task: one of the Task* values
 	State          string
 	Cluster        string
 	OrgHostURL     string
@@ -131,6 +167,13 @@ func parseDedicatedConfigMap(cm *corev1.ConfigMap) (DedicatedEndpoint, error) {
 	case upstream == "" && forward == "":
 		return DedicatedEndpoint{}, errors.New("row sets neither upstream nor forward_url")
 	}
+	task := d["task"]
+	if !knownTask(task) {
+		return DedicatedEndpoint{}, fmt.Errorf("unknown task %q", task)
+	}
+	if task == TaskRerank && d["video_limits"] != "" {
+		return DedicatedEndpoint{}, errors.New("rerank row sets video_limits")
+	}
 	if forward != "" {
 		if err := ValidForwardURL(forward); err != nil {
 			return DedicatedEndpoint{}, err
@@ -146,6 +189,7 @@ func parseDedicatedConfigMap(cm *corev1.ConfigMap) (DedicatedEndpoint, error) {
 		ForwardURL:     strings.TrimRight(forward, "/"),
 		ServingProfile: d["serving_profile"],
 		VideoLimits:    d["video_limits"],
+		Task:           task,
 		State:          d["state"],
 		Cluster:        d["cluster"],
 		OrgHostURL:     d["org_host_url"],
