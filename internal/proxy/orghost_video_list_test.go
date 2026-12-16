@@ -415,7 +415,7 @@ func TestOrgHostVideoListPartWhoseBodyBreaksOffIsA502NotACrash(t *testing.T) {
 			front := httptest.NewServer(srv.Handler())
 			t.Cleanup(front.Close)
 			req := orgHostVideoRequest(http.MethodGet, "/v1/videos", "")
-			out, err := http.NewRequest(http.MethodGet, front.URL+"/v1/videos", nil)
+			out, err := http.NewRequestWithContext(context.Background(), http.MethodGet, front.URL+"/v1/videos", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
