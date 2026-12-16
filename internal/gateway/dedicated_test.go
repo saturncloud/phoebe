@@ -23,6 +23,7 @@ func dedicatedCM(name string, data map[string]string) *corev1.ConfigMap {
 		"adapter":           "",
 		"upstream":          "pd-tf-x-dep-1.org-ns.svc.cluster.local:8000",
 		"serving_profile":   "aggregated",
+		"video_limits":      "",
 		"state":             "running",
 		"cluster":           "hub",
 		"org_host_url":      "https://acme-inference.example.com/v1",
@@ -68,6 +69,7 @@ func TestDedicatedRowResolvesWithEveryField(t *testing.T) {
 	r, _, _ := startedRegistry(t, dedicatedCM("tf-endpoint-dep-1", map[string]string{
 		"served_model_aliases": "my-endpoint-base, ,my-endpoint",
 		"adapter":              "ckpt-1",
+		"video_limits":         `{"sizes":["1280x720"]}`,
 	}))
 	ep, err := r.ResolveDedicated(context.Background(), "org-1", "my-endpoint")
 	if err != nil {
@@ -75,7 +77,7 @@ func TestDedicatedRowResolvesWithEveryField(t *testing.T) {
 	}
 	if ep.ResourceID != "dep-1" || ep.BaseModel != "Qwen/Qwen3-8B" || ep.Adapter != "ckpt-1" ||
 		ep.Upstream == "" || ep.ForwardURL != "" || ep.ServingProfile != "aggregated" ||
-		ep.State != "running" || ep.OrgHostURL == "" || ep.Cluster != "hub" {
+		ep.VideoLimits == "" || ep.State != "running" || ep.OrgHostURL == "" || ep.Cluster != "hub" {
 		t.Fatalf("row = %+v", ep)
 	}
 	if len(ep.Aliases) != 1 || ep.Aliases[0] != "my-endpoint-base" {

@@ -155,6 +155,12 @@ type Server struct {
 	// hosts off: org-host-marked requests fail closed with 503.
 	orgHosts *orgHostRoute
 
+	// videos hands the org host's /v1/videos requests to phoebe-videos.
+	// nil = video generation off on this cluster: local video requests
+	// answer 404 (a create for an endpoint on another cluster is still
+	// forwarded). Set via WithVideos.
+	videos *videosRoute
+
 	// admitter is the distributed shared-inference physical-capacity gate. nil means
 	// the feature is disabled. It runs only after trusted org/model resolution
 	// and model binding, and before any engine request.
@@ -390,6 +396,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		handlerDone = true
 		maxDurationMu.Unlock()
 	}()
+	// A video content download stops the timer once it is checked (the one
+	// exemption, exemptFromMaxStreamDuration).
+	ctx = withMaxStreamDurationExempt(ctx, func() { maxDuration.Stop() })
 	r = r.WithContext(ctx)
 	stallGuard := newStallGuardWriter(w, prot.StreamStallTimeout, cancel)
 	w = stallGuard

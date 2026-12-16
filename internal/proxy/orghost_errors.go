@@ -41,6 +41,11 @@ var (
 		Type:    "invalid_request_error",
 		Code:    "not_found",
 	}
+	orgHostVideoEndpointOnly = clientError{
+		Message: "This endpoint serves the video API only: POST /v1/videos.",
+		Type:    "invalid_request_error",
+		Code:    "video_endpoint",
+	}
 	orgHostForwardLoop = clientError{
 		Message: "This request was already forwarded once and cannot be forwarded again.",
 		Type:    "server_error",

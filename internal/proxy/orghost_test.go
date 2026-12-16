@@ -29,6 +29,20 @@ type fakeTierResolver struct {
 	shared    map[[2]string]gateway.Resolution
 	dedicated []gateway.DedicatedEndpoint
 	err       error
+	// videoClusters is each org's video-clusters entry; videoClustersErr,
+	// when set, is ListVideoClusters' error.
+	videoClusters    map[string][]gateway.VideoCluster
+	videoClustersErr error
+}
+
+func (f *fakeTierResolver) ListVideoClusters(_ context.Context, org string) ([]gateway.VideoCluster, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.videoClustersErr != nil {
+		return nil, f.videoClustersErr
+	}
+	return f.videoClusters[org], nil
 }
 
 func (f *fakeTierResolver) Resolve(_ context.Context, org, model string) (gateway.Resolution, error) {
@@ -492,31 +506,16 @@ func TestOrgHostRefusesWhenEndpointScopeIsNotTrusted(t *testing.T) {
 	}
 }
 
-// TestOrgHostVideoPathsAreNotServed: video is not part of this build (it comes
-// back with issue #13), so every /v1/videos path on the org host is an unknown
-// path and nothing reaches an engine.
-func TestOrgHostVideoPathsAreNotServed(t *testing.T) {
-	be := &orgEngine{}
-	srv := httptest.NewServer(be)
-	defer srv.Close()
-	up, _ := url.Parse(srv.URL)
-	s := newOrgHostTestServer(t, nil, &fakeTierResolver{dedicated: []gateway.DedicatedEndpoint{
-		dedicatedRow("org-1", "mine", "dep-1", up.Host),
-	}}, up)
-	for _, tc := range []struct{ method, path string }{
-		{http.MethodPost, "/v1/videos"},
-		{http.MethodGet, "/v1/videos"},
-		{http.MethodGet, "/v1/videos/video_1"},
-		{http.MethodDelete, "/v1/videos/video_1"},
-	} {
-		rr := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rr, orgHostRequest(tc.method, tc.path, "org-1", chat("mine")))
-		if rr.Code != http.StatusNotFound || errorCode(t, rr.Body.Bytes()) != "not_found" {
-			t.Fatalf("%s %s: status %d body %s, want 404 not_found", tc.method, tc.path, rr.Code, rr.Body.String())
-		}
-	}
-	if be.hits.Load() != 0 {
-		t.Fatalf("engine hits %d", be.hits.Load())
+// TestOrgHostVideoEndpointServesOnlyTheVideoAPI: a video endpoint's row
+// answers only /v1/videos; a chat call naming it is the video_endpoint 404.
+func TestOrgHostVideoEndpointServesOnlyTheVideoAPI(t *testing.T) {
+	row := dedicatedRow("org-1", "vid", "dep-1", "x:1")
+	row.VideoLimits = `{"sizes":["1280x720"]}`
+	s := newOrgHostTestServer(t, nil, &fakeTierResolver{dedicated: []gateway.DedicatedEndpoint{row}}, nil)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, orgHostRequest(http.MethodPost, "/v1/chat/completions", "org-1", chat("vid")))
+	if rr.Code != http.StatusNotFound || errorCode(t, rr.Body.Bytes()) != "video_endpoint" {
+		t.Fatalf("status %d body %s", rr.Code, rr.Body.String())
 	}
 }
 

@@ -41,6 +41,12 @@ with the Atlas schema; they live in phoebe's own database.
   hours that were never rated (an install that ran with the rater suspended).
   `catchup_cursor` is the last hour it rated; `catchup_completed_at` is set when
   nothing is left, after which the rater rates only its trailing window.
+- **`video_job`, `video_billing_event`** — video generation jobs and their raw
+  metering records, written only by phoebe-videos (`cmd/videos`). The reaper
+  deletes the files 24 hours after a job finishes and both rows 30 days after
+  the job was created (`prune.VideoRowRetentionDays`). One
+  `video_billing_event` row per finished job; only completed jobs carry usage.
+  Video rating and the kind-video push are billing-push's (they follow this migration).
 - **`io_log`** — optional, sampled, short-retention request/response body capture
   (M5 I/O logging). Written by the interceptor's iolog sink; OFF by default.
   `cmd/prune` enforces the short retention: rows older than 7 days on `created_at`
@@ -72,6 +78,7 @@ golang-migrate up/down pairs, applied in version order:
 | 0014 | `0014_refused_hour.{up,down}.sql` | `refused_hour` (token-push parks an hour the manager refused for its content, 400/413/422, or that failed local request validation; it is not re-sent until its payload hash changes and does not count against the per-run missed-hour cap; an accepted push deletes the row), and `partial_hour` (an hour the manager answered 200 without storing all of it, saturn-architecture-docs#94: the hour is not recorded as accepted and is sent again every run; the row only remembers that the job already failed for that payload; an accepted push deletes it) |
 | 0015 | `0015_rater_state.{up,down}.sql` | `rater_state` (one row: the rater's one-time catch-up cursor and completion time; the catch-up rates every billing_event hour before the trailing window with no rated_usage or parked_usage row, oldest first, a bounded number per run) |
 | 0016 | `0016_parked_usage_settled.{up,down}.sql` | `settled_at`, `settled_by`, `settle_reason` (nullable) on `parked_usage`: `phoebe-rater -settle-parked` records that an operator settled a parked row by hand (Hugo, 2026-10-27), setting them with `resolved_at` and keeping the row. Expand step. Down drops the columns; settled rows stay resolved, only who and why is lost |
+| 0017 | `0017_video_jobs.{up,down}.sql` | `video_job` (one row per `/v1/videos` job, read and written only by phoebe-videos) and `video_billing_event` (one row per finished job: the raw video metering record). Numbered 0017 because billing-push owns 0013 to 0016 (issue #13 rebuild); rating and pushing video usage are billing-push's |
 
 `embed.go` embeds these into the `migrations` package; `cmd/migrate` applies them.
 

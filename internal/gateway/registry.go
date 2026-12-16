@@ -182,6 +182,12 @@ type RegistryResolver struct {
 	// apart from the shared rows above so neither tier's lookup can return
 	// the other's row.
 	dedicated dedicatedIndex
+	// videoClusters holds the per-org video-clusters entries by ConfigMap
+	// name (videoclusters.go), from their own informer; they never enter the
+	// indexes above.
+	videoClustersInformer cache.SharedIndexInformer
+	videoClustersSynced   atomic.Bool
+	videoClusters         map[string]videoClustersEntry
 }
 
 // WithReadyWorkers makes GraphCapacity scale the published per-worker limits
@@ -215,7 +221,18 @@ func NewRegistryResolver(client kubernetes.Interface, namespace string, log *log
 		byGraph:   map[string]map[string]GraphCapacity{},
 		cmGraph:   map[string]string{},
 		dedicated: newDedicatedIndex(),
+
+		videoClustersInformer: newVideoClustersInformer(client, namespace),
+		videoClusters:         map[string]videoClustersEntry{},
 	}
+	_ = r.videoClustersInformer.SetWatchErrorHandler(func(_ *cache.Reflector, err error) {
+		r.log.Error.Printf("gateway: video-clusters entry watch failed (%v) — the org-wide video list serves the last-known entries (or 503 before the first sync)", err)
+	})
+	_, _ = r.videoClustersInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(obj any) { r.upsertVideoClusters(obj) },
+		UpdateFunc: func(_, obj any) { r.upsertVideoClusters(obj) },
+		DeleteFunc: func(obj any) { r.removeVideoClusters(obj) },
+	})
 
 	// Loud, periodic connectivity logging: client-go invokes this on every
 	// failed list/watch (with its own backoff cadence), so an API-server
@@ -241,6 +258,12 @@ func NewRegistryResolver(client kubernetes.Interface, namespace string, log *log
 // list completes. It does NOT block on the sync (serving must start — gateway
 // requests 503 until sync); it returns when ctx is cancelled.
 func (r *RegistryResolver) Run(ctx context.Context) {
+	go func() {
+		if cache.WaitForCacheSync(ctx.Done(), r.videoClustersInformer.HasSynced) {
+			r.videoClustersSynced.Store(true)
+		}
+	}()
+	go r.videoClustersInformer.Run(ctx.Done())
 	go func() {
 		if cache.WaitForCacheSync(ctx.Done(), r.informer.HasSynced) {
 			r.synced.Store(true)
@@ -620,10 +643,10 @@ func parseRegistryConfigMap(cm *corev1.ConfigMap) (Resolution, cacheKey, error) 
 func (r *RegistryResolver) WaitSynced(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if r.synced.Load() {
+		if r.synced.Load() && r.videoClustersSynced.Load() {
 			return true
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return r.synced.Load()
+	return r.synced.Load() && r.videoClustersSynced.Load()
 }

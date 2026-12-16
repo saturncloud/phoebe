@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"bytes"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -83,5 +86,32 @@ func TestSharedHostCaseVariantModelKeyIs400(t *testing.T) {
 	}
 	if atomic.LoadInt32(&resolver.calls) != 0 {
 		t.Fatal("an ambiguous body must not reach the resolver")
+	}
+}
+
+func TestOrgHostVideoCreateRefusesACaseVariantModel(t *testing.T) {
+	jsonReq := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"a","Model":"b","prompt":"p"}`))
+	jsonReq.Header.Set("Content-Type", "application/json")
+	if m, err := videoCreateModel(jsonReq); err == nil {
+		t.Fatalf("json case variant accepted: %q", m)
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("model", "a")
+	_ = mw.WriteField("Model", "b")
+	_ = mw.Close()
+	mpReq := httptest.NewRequest(http.MethodPost, "/v1/videos", &buf)
+	mpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	if m, err := videoCreateModel(mpReq); err == nil {
+		t.Fatalf("multipart case variant accepted: %q", m)
+	}
+	// The body is still restored for phoebe-videos on success.
+	ok := httptest.NewRequest(http.MethodPost, "/v1/videos", strings.NewReader(`{"model":"a","prompt":"p"}`))
+	ok.Header.Set("Content-Type", "application/json")
+	if m, err := videoCreateModel(ok); err != nil || m != "a" {
+		t.Fatalf("plain create: %q %v", m, err)
+	}
+	if b, _ := io.ReadAll(ok.Body); !strings.Contains(string(b), `"prompt"`) {
+		t.Fatal("body not restored")
 	}
 }
