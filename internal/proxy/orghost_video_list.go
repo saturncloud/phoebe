@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"sync"
@@ -160,6 +161,15 @@ func (s *Server) videoListMerged(w http.ResponseWriter, r *http.Request, id iden
 		wg.Add(1)
 		go func(i int, ep gateway.DedicatedEndpoint) {
 			defer wg.Done()
+			// httputil.ReverseProxy panics with http.ErrAbortHandler when
+			// the upstream body breaks off, and net/http recovers panics
+			// only in its own handler goroutines: unrecovered here, it
+			// would end the process. The part fails and the list is a 502.
+			defer func() {
+				if rec := recover(); rec != nil {
+					answers[i] = videoListAnswer{where: "cluster " + ep.Cluster, failed: fmt.Sprintf("panic: %v", rec)}
+				}
+			}()
 			c := newBodyCapture(maxVideoListCapture)
 			s.forwardOrgHost(c, videoSubRequest(r, r.URL.Path, r.URL.RawQuery), id, ep, false)
 			answers[i] = c.listAnswer("cluster " + ep.Cluster)
@@ -169,6 +179,11 @@ func (s *Server) videoListMerged(w http.ResponseWriter, r *http.Request, id iden
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { // as for the targets above
+				if rec := recover(); rec != nil {
+					answers[parts-1] = videoListAnswer{where: "this cluster", failed: fmt.Sprintf("panic: %v", rec)}
+				}
+			}()
 			c := newBodyCapture(maxVideoListCapture)
 			s.handOffVideo(c, videoSubRequest(r, r.URL.Path, r.URL.RawQuery), requestID, h)
 			answers[parts-1] = c.listAnswer("this cluster")
