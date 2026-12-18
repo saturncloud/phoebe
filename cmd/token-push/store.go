@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/saturncloud/phoebe/internal/meteredusage"
 )
 
 // identity is the rater's gate identity: who used what, at which serving mode,
@@ -24,6 +26,22 @@ type rollupRow struct {
 	Prompt, Cached, Completion, Requests int64
 }
 
+// videoRollupRow is one rated_video_usage row as token-push reads it. Every
+// grain column is NOT NULL (” for an unknown base model or region), and
+// OutputSeconds and GPUSeconds are the exact NUMERIC sums as Postgres prints
+// them.
+type videoRollupRow struct {
+	ID string
+	// UsageID is the usage_id the rater stored for the row ("" if never
+	// stamped). token-push sends a record only when it equals the id it
+	// computes from the row's own fields.
+	UsageID string
+	identity
+	OrgID, BaseModel, Task, Resolution, Region string
+	OutputSeconds, GPUSeconds                  string
+	OutputFrames, Requests                     int64
+}
+
 // refusedHour is a parked hour: refused for its content, with the hash of
 // the payload that was refused.
 type refusedHour struct {
@@ -31,10 +49,26 @@ type refusedHour struct {
 	PayloadSHA256 string
 }
 
-// pushedRow is a usage_id the manager holds for an hour, with its identity.
+// pushedRow is a usage_id the manager holds for an hour, with its kind and
+// identity. Kind "" is read as "token", the pushed_usage column default.
 type pushedRow struct {
 	UsageID string
+	Kind    string
 	identity
+	// held: an id the request lists in `held`, not a record it sends. Its
+	// pushed_usage row already exists and is not re-stamped (ON CONFLICT DO
+	// NOTHING), so pushed_at stays the time token-push last tried to send that
+	// record. If the row was trimmed meanwhile, it is inserted again with
+	// now(), so the id stays known as sent.
+	held bool
+}
+
+// kind returns the row's kind, "token" when unset.
+func (p pushedRow) kind() string {
+	if p.Kind == "" {
+		return meteredusage.KindToken
+	}
+	return p.Kind
 }
 
 // pushStore is token-push's data seam. pgStore is the production one; the unit
@@ -43,6 +77,34 @@ type pushStore interface {
 	// UsagePresent is the liveness guard's input: whether rated_usage and
 	// parked_usage each hold any row.
 	UsagePresent(ctx context.Context) (rated, parked bool, err error)
+	// EverPushedToken reports whether the manager was ever sent a token record
+	// (pushed_usage has a token row). It tells an install that only ever sent
+	// video usage apart from one whose rated_usage was wiped.
+	EverPushedToken(ctx context.Context) (bool, error)
+	// VideoUsageState reports whether any video usage is recorded
+	// (rated_video_usage has a row, or parked_video_usage an unresolved one),
+	// whether the manager was ever sent a video record (pushed_usage has a
+	// video row), and whether some sent video record has no tombstone (the
+	// rater did not remove it). A tombstone is trusted as the rater's: only
+	// the rater writes them (and the runbook's by-hand release). token-push lists kind
+	// "video" when either of the first two holds; no recorded video with an
+	// untombstoned sent record means the video tables were wiped.
+	// stale reports a live rollup whose usage_id still has a tombstone (a
+	// restore outside the rater that skipped deleting it), anywhere, so the
+	// alarm does not stop once the hour leaves the routine window.
+	VideoUsageState(ctx context.Context) (has, everPushed, untombstoned, stale bool, err error)
+	// VideoHour reads one hour's video rollups, its tombstones (the usage_ids
+	// the rater removed on purpose, video_reconcile_deletion) and its
+	// unresolved video parks (ambiguous_org, missing_org) in ONE read-only
+	// snapshot. A park resolves in the same rater transaction that restores
+	// its rollup, so reading the park outside the snapshot could see the park
+	// gone and the rollup not yet back, and release the record. The rater writes a removal and its tombstone, and
+	// clears the tombstone of an id that is live again, in one transaction;
+	// one snapshot therefore never shows an id both missing and untombstoned
+	// because of a rater run in between, nor live and tombstoned. Only a
+	// tombstoned id may be deleted by absence; any other sent video id with no
+	// rollup was lost and is held.
+	VideoHour(ctx context.Context, hour time.Time) ([]videoRollupRow, map[string]bool, []identity, error)
 	Rollups(ctx context.Context, hour time.Time) ([]rollupRow, error)
 	// ParkedIdentities lists the identities of the hour whose usage is parked
 	// and unresolved, for reasons that can hide an already-sent record
@@ -52,8 +114,10 @@ type pushStore interface {
 	// Pushed lists the usage_ids the manager holds for the hour after
 	// token-push's last request for it.
 	Pushed(ctx context.Context, hour time.Time) ([]pushedRow, error)
-	// ResolvedHours lists hours before `before` with a parked row resolved after
-	// the hour's last accepted push: they must be re-sent however old.
+	// ResolvedHours lists hours before `before` that must be re-sent however
+	// old: a parked row (token or video) resolved after the hour's last
+	// accepted push, or a video record the rater removed (tombstoned) that the
+	// manager still holds and no park holds.
 	ResolvedHours(ctx context.Context, before time.Time) ([]time.Time, error)
 	// EverPushed reports whether the manager has ever accepted an hour from
 	// this install (pushed_hour has a row). With rated_usage empty, it tells a
@@ -64,7 +128,8 @@ type pushStore interface {
 	// Only such an hour may be sent as an empty snapshot.
 	HourEverSent(ctx context.Context, hour time.Time) (bool, error)
 	// UnsentHours lists, oldest first and at most limit, the hours before
-	// `before` that have rated_usage, come after the automatic re-send floor
+	// `before` that have rated_usage or rated_video_usage, come after the
+	// automatic re-send floor
 	// (token_push_state.auto_floor: the first hour accepted by a scheduled run),
 	// were never accepted (no pushed_hour row) and are not parked (no
 	// refused_hour row). No floor yet: none.
@@ -74,8 +139,8 @@ type pushStore interface {
 	// newly partial (false when the same payload was already reported).
 	RecordPartial(ctx context.Context, hour time.Time, summary, payloadSHA256 string) (bool, error)
 	// BackfillHours lists, oldest first and at most limit, the hours BEFORE the
-	// automatic re-send floor that have rated_usage, were never accepted and are
-	// not parked: usage from before the install's first connection, sent by
+	// automatic re-send floor that have rated_usage or rated_video_usage, were
+	// never accepted and are not parked: usage from before the install's first connection, sent by
 	// scheduled runs once the floor is set. rated_usage is never pruned, so this
 	// reaches the install's first hour of usage. No floor yet: none.
 	BackfillHours(ctx context.Context, limit int) ([]time.Time, error)
@@ -97,20 +162,103 @@ type pushStore interface {
 	// still known as sent; listing an id the manager does not have in `held` is
 	// harmless, forgetting one it does have is not.
 	RecordIntent(ctx context.Context, hour time.Time, rows []pushedRow) error
-	// RecordAccepted makes pushed_usage for the hour exactly rows (what the
-	// manager now holds) and stamps pushed_hour. With setAutoFloor (a scheduled
+	// RecordAccepted makes pushed_usage for the hour and the request's kinds
+	// exactly rows (what the manager now holds) and stamps pushed_hour. Rows of
+	// a kind the request did not list are kept: the manager kept those
+	// records too. With setAutoFloor (a scheduled
 	// run), it also sets token_push_state.auto_floor to the hour if no floor is
 	// set yet; an explicit -since/-until run passes false and never moves it.
 	// An accepted hour is no longer parked: its refused_hour row is deleted.
-	RecordAccepted(ctx context.Context, hour time.Time, rows []pushedRow, setAutoFloor bool) error
+	RecordAccepted(ctx context.Context, hour time.Time, kinds []string, rows []pushedRow, setAutoFloor bool) error
 }
 
 type pgStore struct{ db *sql.DB }
+
+func (s pgStore) EverPushedToken(ctx context.Context) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pushed_usage WHERE kind = 'token')`).Scan(&found)
+	return found, err
+}
 
 func (s pgStore) UsagePresent(ctx context.Context) (rated, parked bool, err error) {
 	err = s.db.QueryRowContext(ctx,
 		`SELECT EXISTS (SELECT 1 FROM rated_usage), EXISTS (SELECT 1 FROM parked_usage)`).Scan(&rated, &parked)
 	return rated, parked, err
+}
+
+func (s pgStore) VideoUsageState(ctx context.Context) (has, everPushed, untombstoned, stale bool, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM rated_video_usage)
+		        OR EXISTS (SELECT 1 FROM parked_video_usage WHERE resolved_at IS NULL),
+		        EXISTS (SELECT 1 FROM pushed_usage WHERE kind = 'video'),
+		        EXISTS (SELECT 1 FROM pushed_usage u
+		                 WHERE u.kind = 'video'
+		                   AND NOT EXISTS (SELECT 1 FROM video_reconcile_deletion t
+		                                    WHERE t.window_start = u.window_start AND t.usage_id = u.usage_id)),
+		        EXISTS (SELECT 1 FROM rated_video_usage v
+		                  JOIN video_reconcile_deletion t ON t.window_start = v.window_start AND t.usage_id = v.usage_id)`).
+		Scan(&has, &everPushed, &untombstoned, &stale)
+	return has, everPushed, untombstoned, stale, err
+}
+
+// videoHourQuery reads every video rollup of one hour. NUMERIC as text, so the
+// sums reach the wire exactly.
+const videoHourQuery = `
+SELECT v.id, v.auth_id, v.owner_type, v.owner_id, v.resource_id, v.model_id, v.serving_mode,
+       v.org_id, v.base_model, v.task, v.resolution, v.region,
+       v.output_seconds::text, v.output_frames, v.request_count, v.gpu_seconds::text,
+       COALESCE(v.usage_id, '')
+  FROM rated_video_usage v
+ WHERE v.window_start = $1
+ ORDER BY v.id`
+
+func (s pgStore) VideoHour(ctx context.Context, hour time.Time) ([]videoRollupRow, map[string]bool, []identity, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("begin video hour snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, videoHourQuery, hour)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("query rated_video_usage: %w", err)
+	}
+	var out []videoRollupRow
+	for rows.Next() {
+		var r videoRollupRow
+		if err := rows.Scan(&r.ID, &r.AuthID, &r.OwnerType, &r.OwnerID, &r.ResourceID, &r.ModelID, &r.ServingMode,
+			&r.OrgID, &r.BaseModel, &r.Task, &r.Resolution, &r.Region,
+			&r.OutputSeconds, &r.OutputFrames, &r.Requests, &r.GPUSeconds, &r.UsageID); err != nil {
+			_ = rows.Close()
+			return nil, nil, nil, fmt.Errorf("scan rated_video_usage: %w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("read rated_video_usage: %w", err)
+	}
+	_ = rows.Close()
+	trows, err := tx.QueryContext(ctx, `SELECT usage_id FROM video_reconcile_deletion WHERE window_start = $1`, hour)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("query video_reconcile_deletion: %w", err)
+	}
+	tomb := map[string]bool{}
+	for trows.Next() {
+		var id string
+		if err := trows.Scan(&id); err != nil {
+			_ = trows.Close()
+			return nil, nil, nil, fmt.Errorf("scan video_reconcile_deletion: %w", err)
+		}
+		tomb[id] = true
+	}
+	if err := trows.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("read video_reconcile_deletion: %w", err)
+	}
+	_ = trows.Close()
+	parked, err := parkedIdentitiesIn(ctx, tx, "parked_video_usage", hour)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return out, tomb, parked, nil
 }
 
 // hourQuery reads every rollup of one hour. No money: the manager prices.
@@ -148,7 +296,7 @@ func scanIdentities(rows *sql.Rows, withUsageID bool) ([]pushedRow, error) {
 		var p pushedRow
 		dest := []any{&p.AuthID, &p.OwnerType, &p.OwnerID, &p.ResourceID, &p.ModelID, &p.ServingMode}
 		if withUsageID {
-			dest = append([]any{&p.UsageID}, dest...)
+			dest = append([]any{&p.UsageID, &p.Kind}, dest...)
 		}
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
@@ -159,14 +307,29 @@ func scanIdentities(rows *sql.Rows, withUsageID bool) ([]pushedRow, error) {
 }
 
 func (s pgStore) ParkedIdentities(ctx context.Context, hour time.Time) ([]identity, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT auth_id, owner_type, owner_id, resource_id, model_id, serving_mode
-		FROM parked_usage WHERE window_start = $1 AND resolved_at IS NULL AND reason <> 'owner_conflict'`, hour)
+	return s.parkedIdentities(ctx, "parked_usage", hour)
+}
+
+// parkedIdentities reads one parked table; table is one of two constants.
+// parkedIdentitiesIn does the same through q, the database or a snapshot's
+// transaction.
+func (s pgStore) parkedIdentities(ctx context.Context, table string, hour time.Time) ([]identity, error) {
+	return parkedIdentitiesIn(ctx, s.db, table, hour)
+}
+
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func parkedIdentitiesIn(ctx context.Context, q queryer, table string, hour time.Time) ([]identity, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT auth_id, owner_type, owner_id, resource_id, model_id, serving_mode
+		FROM `+table+` WHERE window_start = $1 AND resolved_at IS NULL AND reason <> 'owner_conflict'`, hour)
 	if err != nil {
-		return nil, fmt.Errorf("query parked_usage: %w", err)
+		return nil, fmt.Errorf("query %s: %w", table, err)
 	}
 	ps, err := scanIdentities(rows, false)
 	if err != nil {
-		return nil, fmt.Errorf("scan parked_usage: %w", err)
+		return nil, fmt.Errorf("scan %s: %w", table, err)
 	}
 	out := make([]identity, len(ps))
 	for i, p := range ps {
@@ -176,7 +339,7 @@ func (s pgStore) ParkedIdentities(ctx context.Context, hour time.Time) ([]identi
 }
 
 func (s pgStore) Pushed(ctx context.Context, hour time.Time) ([]pushedRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT usage_id, auth_id, owner_type, owner_id, resource_id, model_id, serving_mode
+	rows, err := s.db.QueryContext(ctx, `SELECT usage_id, kind, auth_id, owner_type, owner_id, resource_id, model_id, serving_mode
 		FROM pushed_usage WHERE window_start = $1 ORDER BY usage_id`, hour)
 	if err != nil {
 		return nil, fmt.Errorf("query pushed_usage: %w", err)
@@ -189,11 +352,37 @@ func (s pgStore) Pushed(ctx context.Context, hour time.Time) ([]pushedRow, error
 }
 
 func (s pgStore) ResolvedHours(ctx context.Context, before time.Time) ([]time.Time, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT p.window_start
-		FROM parked_usage p LEFT JOIN pushed_hour h ON h.window_start = p.window_start
-		WHERE p.resolved_at IS NOT NULL AND p.window_start < $1
-		  AND (h.pushed_at IS NULL OR p.resolved_at > h.pushed_at)
-		ORDER BY p.window_start`, before)
+	// Also every hour where the manager still holds a video record the rater
+	// removed (a tombstoned id still in pushed_usage, its identity not parked):
+	// a change the manager has not seen, e.g. an explicit re-rate of an older
+	// hour. Decided from state, not from timestamps, so a rater run that
+	// overlaps a push cannot hide it; once the re-send is accepted the id
+	// leaves pushed_usage and the hour drops out.
+	rows, err := s.db.QueryContext(ctx, `SELECT window_start FROM (
+		SELECT p.window_start
+		  FROM (SELECT window_start, resolved_at FROM parked_usage
+		        UNION ALL
+		        SELECT window_start, resolved_at FROM parked_video_usage) p
+		  LEFT JOIN pushed_hour h ON h.window_start = p.window_start
+		 WHERE p.resolved_at IS NOT NULL AND p.window_start < $1
+		   AND (h.pushed_at IS NULL OR p.resolved_at > h.pushed_at)
+		UNION
+		SELECT u.window_start
+		  FROM pushed_usage u
+		  JOIN video_reconcile_deletion t ON t.window_start = u.window_start AND t.usage_id = u.usage_id
+		 WHERE u.kind = 'video' AND u.window_start < $1
+		   -- A live id is sent anyway; its stale tombstone is an alarm
+		   -- (VideoHour), not a reason to re-send the hour every run.
+		   AND NOT EXISTS (SELECT 1 FROM rated_video_usage v
+		                    WHERE v.window_start = u.window_start AND v.usage_id = u.usage_id)
+		   AND NOT EXISTS (SELECT 1 FROM parked_video_usage pv
+		                    WHERE pv.window_start = u.window_start AND pv.resolved_at IS NULL
+		                      AND pv.reason <> 'owner_conflict'
+		                      AND pv.auth_id = u.auth_id AND pv.owner_type = u.owner_type
+		                      AND pv.owner_id = u.owner_id AND pv.resource_id = u.resource_id
+		                      AND pv.model_id = u.model_id AND pv.serving_mode = u.serving_mode)
+		) r
+		ORDER BY window_start`, before)
 	if err != nil {
 		return nil, fmt.Errorf("query resolved parked hours: %w", err)
 	}
@@ -223,9 +412,9 @@ func (s pgStore) HourEverSent(ctx context.Context, hour time.Time) (bool, error)
 }
 
 // unsentHoursQuery walks the hours after the automatic re-send floor one by
-// one and keeps those with usage, no pushed_hour row and no refused_hour row
-// (a parked hour is re-checked separately, so it never uses up the cap). With
-// no token_push_state row the cross join is empty, so nothing qualifies until
+// one and keeps those with usage (token or video), no pushed_hour row and no
+// refused_hour row (a parked hour is re-checked separately, so it never uses
+// up the cap). With no token_push_state row the cross join is empty, so nothing qualifies until
 // a scheduled run has an hour accepted. Walking the series costs index probes
 // per hour since the floor, not a scan of all of rated_usage.
 const unsentHoursQuery = `
@@ -234,24 +423,28 @@ SELECT g.h
        generate_series(s.auto_floor + interval '1 hour', $1::timestamptz - interval '1 hour', interval '1 hour') AS g(h)
  WHERE NOT EXISTS (SELECT 1 FROM pushed_hour p WHERE p.window_start = g.h)
    AND NOT EXISTS (SELECT 1 FROM refused_hour r WHERE r.window_start = g.h)
-   AND EXISTS (SELECT 1 FROM rated_usage ru WHERE ru.window_start = g.h)
+   AND (EXISTS (SELECT 1 FROM rated_usage ru WHERE ru.window_start = g.h)
+        OR EXISTS (SELECT 1 FROM rated_video_usage v WHERE v.window_start = g.h))
  ORDER BY g.h
  LIMIT $2`
 
-// backfillHoursCTE walks the hours from the oldest rated_usage hour up to the
+// backfillHoursCTE walks the hours from the oldest rated_usage or
+// rated_video_usage hour (LEAST ignores a NULL) up to the
 // floor (exclusive) and keeps those with usage, never accepted and not
 // parked: the usage from before the install's first connection. Accepted
 // hours (by an earlier back-fill run or an operator's -since/-until run) have
-// a pushed_hour row and are not re-sent. No token_push_state row, or an empty
-// rated_usage (min is NULL): no rows.
+// a pushed_hour row and are not re-sent. No token_push_state row, or both
+// rollup tables empty (min is NULL): no rows.
 const backfillHoursCTE = `
 WITH backfill AS (
 SELECT g.h
   FROM token_push_state s,
-       generate_series((SELECT min(window_start) FROM rated_usage), s.auto_floor - interval '1 hour', interval '1 hour') AS g(h)
+       generate_series(LEAST((SELECT min(window_start) FROM rated_usage), (SELECT min(window_start) FROM rated_video_usage)),
+                       s.auto_floor - interval '1 hour', interval '1 hour') AS g(h)
  WHERE NOT EXISTS (SELECT 1 FROM pushed_hour p WHERE p.window_start = g.h)
    AND NOT EXISTS (SELECT 1 FROM refused_hour r WHERE r.window_start = g.h)
-   AND EXISTS (SELECT 1 FROM rated_usage ru WHERE ru.window_start = g.h)
+   AND (EXISTS (SELECT 1 FROM rated_usage ru WHERE ru.window_start = g.h)
+        OR EXISTS (SELECT 1 FROM rated_video_usage v WHERE v.window_start = g.h))
 )`
 
 const backfillHoursQuery = backfillHoursCTE + `
@@ -348,10 +541,14 @@ func (s pgStore) MarkRefusedChecked(ctx context.Context, hours []time.Time) erro
 
 func insertPushed(ctx context.Context, tx *sql.Tx, hour time.Time, rows []pushedRow) error {
 	for _, r := range rows {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO pushed_usage (window_start, usage_id, auth_id, owner_type, owner_id,
-			resource_id, model_id, serving_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT ON CONSTRAINT pushed_usage_pk DO UPDATE SET pushed_at = now()`,
-			hour, r.UsageID, r.AuthID, r.OwnerType, r.OwnerID, r.ResourceID, r.ModelID, r.ServingMode); err != nil {
+		onConflict := `DO UPDATE SET pushed_at = now(), kind = EXCLUDED.kind`
+		if r.held {
+			onConflict = `DO NOTHING`
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO pushed_usage (window_start, usage_id, kind, auth_id, owner_type, owner_id,
+			resource_id, model_id, serving_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			ON CONFLICT ON CONSTRAINT pushed_usage_pk `+onConflict,
+			hour, r.UsageID, r.kind(), r.AuthID, r.OwnerType, r.OwnerID, r.ResourceID, r.ModelID, r.ServingMode); err != nil {
 			return fmt.Errorf("record pushed usage: %w", err)
 		}
 	}
@@ -374,14 +571,14 @@ func (s pgStore) RecordIntent(ctx context.Context, hour time.Time, rows []pushed
 	return s.inTx(ctx, func(tx *sql.Tx) error { return insertPushed(ctx, tx, hour, rows) })
 }
 
-func (s pgStore) RecordAccepted(ctx context.Context, hour time.Time, rows []pushedRow, setAutoFloor bool) error {
+func (s pgStore) RecordAccepted(ctx context.Context, hour time.Time, kinds []string, rows []pushedRow, setAutoFloor bool) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		keep := make([]string, len(rows))
 		for i, r := range rows {
 			keep[i] = r.UsageID
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM pushed_usage WHERE window_start = $1 AND NOT (usage_id = ANY($2))`,
-			hour, keep); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pushed_usage WHERE window_start = $1 AND kind = ANY($3)
+			AND NOT (usage_id = ANY($2))`, hour, keep, kinds); err != nil {
 			return fmt.Errorf("trim pushed usage: %w", err)
 		}
 		if err := insertPushed(ctx, tx, hour, rows); err != nil {
