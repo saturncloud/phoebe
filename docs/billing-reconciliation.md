@@ -88,6 +88,8 @@ identity is (auth_id, owner, resource_id, model_id, serving_mode) in one hour.
          serving_mode, reason, event_count, prompt_tokens, cached_tokens,
          completion_tokens, first_parked_at, last_seen_at
     FROM parked_usage WHERE resolved_at IS NULL ORDER BY window_start;
+  -- video: the same from parked_video_usage, with output_seconds,
+  -- output_frames, request_count and gpu_seconds
   ```
 - **Resolution.** Fix the cause (header propagation, or correct the evidence in
   `billing_event`). Every rater run re-checks unresolved parked hours from the last
@@ -114,7 +116,7 @@ identity is (auth_id, owner, resource_id, model_id, serving_mode) in one hour.
   `-` is the empty owner of an `owner_conflict` row):
 
   ```sh
-  phoebe-rater -settle-parked -hour 2026-09-14T04:00:00Z \
+  phoebe-rater -settle-parked -hour 2026-09-14T04:00:00Z -kind token \
     -auth-id <AUTH_ID> -owner <OWNER> -resource-id <RESOURCE_ID> \
     -model-id <MODEL_ID> -serving-mode <MODE> -parked-reason <REASON> \
     -settled-by <you> -settle-reason "<why, and what was done in the manager>"
@@ -125,7 +127,8 @@ identity is (auth_id, owner, resource_id, model_id, serving_mode) in one hour.
   settled, or the hour is younger than 30 days while all its raw events are
   still present, so its usage can still be billed: fix the cause and re-run the
   hour instead). The row is kept: the command sets `resolved_at` with
-  `settled_at`, `settled_by` and `settle_reason` (migration 0016). From then on
+  `settled_at`, `settled_by` and `settle_reason` (migration 0016; 0018 for
+  video rows, which take `-kind video`). From then on
   rater runs do not log it at ERROR or exit `4` for it, and refuse (exit `1`)
   any window that contains its hour, because its conflict is still in the raw
   events and a re-run would park it again. Do not settle with a bare `UPDATE
@@ -141,6 +144,94 @@ identity is (auth_id, owner, resource_id, model_id, serving_mode) in one hour.
   what it bills), so the re-send needs no further action.
 - **Held ids.** While an identity is parked, every push of its hour lists the
   usage_ids the manager accepted for it earlier in `held`.
+
+### Parked video usage
+
+Video generation jobs (kind `video`, migration 0018) are parked the same way, in
+`parked_video_usage`, with video quantities (`output_seconds`, `output_frames`,
+`request_count`, `gpu_seconds`) instead of token counts. The identity is the same
+(auth_id, owner, resource_id, model_id, serving_mode) in one hour, and the
+reasons are `owner_conflict`, `ambiguous_org` and `missing_org` (org_id `''`).
+There is no `ambiguous_base`: base model, task, resolution and region are part
+of the video grain, so two values are two records, not a conflict.
+
+- `phoebe-rater -list-parked` lists both kinds; its `KIND` column says which, and
+  its `USAGE` column carries the counts in the kind's own units. The raw-event
+  check counts `video_billing_event` rows for a video row.
+- Resolution, the pruned-raw-events rule and holding are the same as above, with
+  `video_billing_event` and `parked_video_usage` in place of `billing_event` and
+  `parked_usage`. Holding is per kind: a parked video identity holds only its
+  video usage_ids (`pushed_usage.kind`), never a token record.
+- Video jobs that cannot become any record (an empty auth, resource or model id,
+  a `|` in the org, owner or resource id, a negative or NaN quantity, or a
+  completed job whose `request_count` is not 1)
+  are withheld per job, logged at ERROR, and make the rater exit `2`, like
+  invalid token events.
+- phoebe-videos deletes `video_billing_event` rows after 30 days, always. So the
+  rater never re-rates video in an hour older than 29 days, even in an explicit
+  `--since/--until` run. That hour's `rated_video_usage` rows are the record and
+  are kept as they are, and the run logs a WARN naming how many hours it left
+  alone. Tokens in such a window are re-rated as usual. If such a window also
+  finds completed, rateable video jobs of an identity with no video rollup and no
+  unresolved park, it logs them at ERROR and exits `2`. Those jobs are never
+  billed automatically: export them before the 30-day prune, and settle them by
+  hand through the manager's credit path.
+- Every routine run, once the one-time catch-up is done, also checks the hours
+  between 29 days ago and its own trailing window. If an identity has completed,
+  rateable video jobs there with no video rollup and no unresolved park (the
+  rater was down longer than its trailing window), the run logs them at ERROR
+  and exits `2`. It keeps doing so on each run until they are re-rated with
+  `--since/--until`, which must happen before they pass 29 days.
+- **Tombstones and vanished video.** The rater stores each video rollup's wire
+  `usage_id` (`rated_video_usage.usage_id`). Whenever it removes one, it writes a
+  tombstone to `video_reconcile_deletion` in the same transaction. That happens
+  for a reconcile deletion (`reconcile`), a park (`parked`), or a new `org_id`
+  for the same grain (`regrained`). token-push lets the manager delete a sent
+  video record by absence only when its id has a tombstone. A parked identity's
+  ids stay held while the park is unresolved.
+  - A restore of `rated_video_usage` rows must also delete their ids from
+    `video_reconcile_deletion` in the same transaction. Otherwise a stale
+    tombstone would release the record if it were lost again. token-push
+    reports a live rollup that still has a tombstone at ERROR and exits `1`.
+    A rater run over the hour also clears the tombstone of every id live in
+    it, but routine runs reach back only 24 hours (7 days for parked hours).
+    For an older hour, delete the tombstone or re-rate the hour with
+    `--since/--until`.
+  - Any other sent video id with no rollup was lost. token-push holds it, so the
+    manager keeps the record, logs `video record(s) this install sent have no
+    rollup and no tombstone` at ERROR, and exits `1` each time the hour is sent.
+    - To keep billing it, restore the rollup in `rated_video_usage` with its
+      `usage_id`.
+    - To let it go, write the tombstone by hand, then re-send the hour with
+      `-since/-until`. Re-rating cannot do this: the rater tombstones only rows
+      it deletes, and a lost row is not there to delete. Do not delete the id
+      from `pushed_usage` instead: if it was the hour's only video record, the
+      hour stops listing video and the manager keeps the record silently.
+
+      ```sql
+      -- <reason> is 'reconcile' here, 'regrained' for an id replaced by a new one.
+      INSERT INTO video_reconcile_deletion (window_start, usage_id, auth_id, owner_type,
+          owner_id, resource_id, model_id, serving_mode, reason)
+      SELECT window_start, usage_id, auth_id, owner_type, owner_id, resource_id,
+             model_id, serving_mode, '<reason>'
+        FROM pushed_usage WHERE window_start = '<hour>' AND usage_id = '<id>';
+      ```
+  - An hour where the manager still holds a record the rater removed (an
+    explicit re-rate of an older hour) is re-sent automatically, however old,
+    like an hour with a resolved park. It drops out once the manager accepts
+    the release. If the record stays held (its identity is held back by
+    token-push), the hour is re-sent on every run, with the run's exit 2,
+    until the held-back rollup is fixed.
+  - If no video usage is recorded at all although video was sent before, the
+    video tables look wiped. Every run then logs it at ERROR and exits `1`.
+  - A rollup whose stored `usage_id` is not the id of its own fields was edited
+    outside the rater, or rated under another `usage_id` rule. It is held back,
+    not sent under a new id (exit `2`). Inside the 29-day reach, re-rating the
+    hour re-stamps it and tombstones the old id. Older hours are never re-rated:
+    fix the row by hand. Set `usage_id` to the id of its fields (the
+    `HOLDING BACK` log line names it). If the old stored id is in
+    `pushed_usage` (the manager holds it), write a `regrained` tombstone for it
+    as above.
 
 ## Routine checks and alert conditions
 
@@ -227,6 +318,9 @@ one, and lists what it rejected in its 200 answer. token-push then:
 - does not record the hour as accepted, so every later run sends it again, logging a WARN
   while the answer is unchanged;
 - records the hour in `partial_hour` until the manager stores all of it, then deletes the row.
+
+This applies to video records exactly as to token records: a rejected video record, or a
+rejected `video` kind, leaves the hour's token records stored and the hour re-sent every run.
 
 The manager records the same hour and its billing pass alarms when an install has had an hour
 not fully stored for more than 24 hours. To find the cause, read the rejection in the log or
