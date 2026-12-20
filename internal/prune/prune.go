@@ -87,6 +87,12 @@ const (
 	DefaultIoLogRetentionDays = 7
 	// MinIoLogRetentionDays keeps io_log pruning from being a table wipe.
 	MinIoLogRetentionDays = 1
+	// VideoRowRetentionDays is how long phoebe-videos keeps video_job and
+	// video_billing_event rows (internal/videos reaper, always on, not
+	// configurable). Whatever rates video_billing_event must never re-rate an
+	// hour older than this: a re-run of an hour whose rows are gone would
+	// find no usage for it.
+	VideoRowRetentionDays = 30
 	// DefaultBatchSize is how many rows one DELETE statement removes. Batches
 	// bound statement time, lock hold, and WAL per statement; the loop repeats
 	// until a batch deletes nothing.

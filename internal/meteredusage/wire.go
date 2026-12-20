@@ -21,6 +21,7 @@ package meteredusage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,12 +139,45 @@ type TokenQuantities struct {
 	RequestCount     int64 `json:"request_count"`
 }
 
-// Response is the manager's 200 body.
+// Response is the manager's 200 body. Since saturn-aws-manager#354 (Hugo,
+// 2026-12-14, saturn-architecture-docs#94: "manager keeps good rows") a bad
+// record, or a kind the manager does not know, no longer refuses the whole
+// hour: the other records are stored, and Rejected and RejectedKinds list what
+// was not. A rejected record's earlier stored value is kept by the manager.
 type Response struct {
-	Accepted    int64    `json:"accepted"`
-	Deleted     int64    `json:"deleted"`
-	WindowStart string   `json:"window_start"`
-	Kinds       []string `json:"kinds"`
+	Accepted      int64            `json:"accepted"`
+	Deleted       int64            `json:"deleted"`
+	WindowStart   string           `json:"window_start"`
+	Kinds         []string         `json:"kinds"`
+	Rejected      []RejectedRecord `json:"rejected"`
+	RejectedKinds []string         `json:"rejected_kinds"`
+}
+
+// RejectedRecord is one record the manager did not store. UsageID is empty
+// when the manager could not read it.
+type RejectedRecord struct {
+	Index   int    `json:"index"`
+	UsageID string `json:"usage_id"`
+	Path    string `json:"path"`
+	Error   string `json:"error"`
+}
+
+// FullyAccepted reports whether the manager stored every record and kind sent.
+func (r Response) FullyAccepted() bool {
+	return len(r.Rejected) == 0 && len(r.RejectedKinds) == 0
+}
+
+// RejectionSummary is a one-line account of what the manager rejected.
+func (r Response) RejectionSummary() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d record(s) rejected", len(r.Rejected))
+	if len(r.Rejected) > 0 {
+		fmt.Fprintf(&b, " (first: %s: %s)", r.Rejected[0].Path, r.Rejected[0].Error)
+	}
+	if len(r.RejectedKinds) > 0 {
+		fmt.Fprintf(&b, "; kinds rejected %v", r.RejectedKinds)
+	}
+	return b.String()
 }
 
 // attributePairs lists the token attributes as (key, value) pairs. It is the

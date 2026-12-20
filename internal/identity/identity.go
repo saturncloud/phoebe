@@ -81,10 +81,11 @@ const (
 	// copies the value verbatim; there is no default. The empty string is not a
 	// serving mode anywhere (the 2026-09-29 serving-mode ruling).
 	HeaderServingMode = "X-Saturn-Serving-Mode"
-	// HeaderServingProfile distinguishes the established aggregated dedicated
-	// path from the disaggregated topology whose two pools may be parked at
-	// zero. Atlas stamps it per route; only "disaggregated" enables dedicated
-	// wake probing.
+	// HeaderServingProfile is a dedicated route's topology, "aggregated" or
+	// "disaggregated". Atlas stamps it per route, and either value enables
+	// dedicated wake probing: Atlas parks idle dedicated graphs of both
+	// shapes (saturn-architecture-docs #63). A route without it is never
+	// probed.
 	HeaderServingProfile = "X-Saturn-Serving-Profile"
 
 	// HeaderGateway marks a request that arrived on the TF shared-inference
@@ -188,6 +189,27 @@ const (
 	// this design exists to make impossible. phoebe FAILS CLOSED: an absent/invalid
 	// upstream → the request is refused, never forwarded to a default or a guess.
 	HeaderUpstream = "X-Saturn-Upstream"
+
+	// HeaderOrgHost marks a request that arrived on an org host,
+	// <label>-inference.<domain> (issue #71, tenant-domains design 4.1): the
+	// route that serves one org's dedicated endpoints and their videos. Only the saturn-k8s
+	// tf-org-hosts route's header Middleware sets it, after the org-host
+	// ForwardAuth (auth-server /tf/org-host, which asks Atlas's
+	// /api/auth/org-host/check) has pinned the host's org (HeaderOrgID).
+	// Every other Token Factory route blanks it. Read strictly through the
+	// trusted-header registry: only the exact value "true" marks an org-host
+	// request. On such a request the body model= picks the endpoint, and
+	// phoebe resolves it against the org's dedicated rows in the served-model
+	// registry; no per-route header is honoured.
+	HeaderOrgHost = "X-Saturn-Org-Host"
+
+	// HeaderEndpointScope carries the one dedicated endpoint (deployment id)
+	// a key narrowed to one endpoint may reach on an org host. Stamped only
+	// by the org-host ForwardAuth (authResponseHeaders), blanked on every
+	// other route. Present: the resolved endpoint must be exactly this one,
+	// or the request is refused (403 model_not_authorized). A present but
+	// empty or malformed value refuses.
+	HeaderEndpointScope = "X-Saturn-Endpoint-Scope"
 )
 
 // Identity is the trusted, pre-resolved caller identity for a request. Phoebe
@@ -266,6 +288,21 @@ type Identity struct {
 	// (parseTrustedGroupScopes); Identity carries the envelope verbatim,
 	// exactly like the eight scoped rate-limit fields above.
 	GroupScopes string
+	// VideoLimits is a video generation endpoint's limits (compact JSON,
+	// videos.Limits), non-empty only on a video endpoint. It is never read
+	// from a request header: phoebe sets it from the endpoint's served-model
+	// registry row (video_limits) on the org host (issue #13, decision 1:
+	// video is served on the org host only, and no route stamps
+	// X-Saturn-Video-Limits). FromRequest always leaves it empty.
+	VideoLimits string
+	// OrgHost reports the request arrived on an org host (HeaderOrgHost ==
+	// "true"). The org comes from the edge (OrgID); phoebe resolves the
+	// endpoint from the registry and fills the routing and billing fields.
+	OrgHost bool
+	// EndpointScopePresent and EndpointScope carry HeaderEndpointScope.
+	// Present with any value other than one endpoint id refuses.
+	EndpointScopePresent bool
+	EndpointScope        string
 }
 
 // The two serving modes, spelled exactly as they are stored in billing_event and
@@ -287,7 +324,7 @@ func ValidServingMode(s string) bool {
 //
 // The R3 envelope reads (gateway mark, org, owner, serving mode, served
 // model, every rate-limit policy header, and the group scope envelope —
-// the pinned 15) resolve through the trusted-header registry: a header
+// the pinned 17) resolve through the trusted-header registry: a header
 // outside the active set is treated
 // as ABSENT, never read for a trust decision. The remaining identity headers
 // are read directly (ratified edge contract, outside the R3 gate). The proxy
@@ -325,6 +362,9 @@ func FromRequest(r *http.Request) Identity {
 		OwnerRateLimitUncachedPromptTokens: trustedHeaderValue(r, HeaderOwnerRateLimitUncachedPromptTokens),
 		OwnerRateLimitGeneratedTokens:      trustedHeaderValue(r, HeaderOwnerRateLimitGeneratedTokens),
 		GroupScopes:                        trustedHeaderValue(r, HeaderGroupScopes),
+		OrgHost:                            trustedHeaderValue(r, HeaderOrgHost) == "true",
+		EndpointScopePresent:               trustedHeaderPresent(r, HeaderEndpointScope),
+		EndpointScope:                      trustedHeaderValue(r, HeaderEndpointScope),
 	}
 }
 

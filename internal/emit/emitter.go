@@ -206,13 +206,99 @@ func (e *DurableEmitter) Close(ctx context.Context) error {
 	return e.wal.close()
 }
 
-// worker drains the event channel and ships each event to Valkey, falling to
-// the WAL on XADD error. It exits only when the channel is closed AND fully
-// drained — never on "momentarily empty", which would strand racing Emits.
+// worker drains the event channel and ships events to Valkey, falling to the
+// WAL for each event whose XADD fails. It takes whatever is already queued, up
+// to xaddBatchSize, and sends it in one pipelined round trip: one XADD per
+// round trip capped the four workers at about 1,000 events/s, the queue then
+// filled, and every request fell to the fsync'd WAL on its own path, which set
+// the ceiling of about 830 short requests/s through phoebe (issue 66). It
+// exits only when the channel is closed AND fully drained — never on
+// "momentarily empty", which would strand racing Emits.
 func (e *DurableEmitter) worker() {
 	defer e.wg.Done()
 	for ev := range e.ch {
-		e.xadd(ev)
+		batch := []metering.Event{ev}
+	fill:
+		for len(batch) < e.xaddBatchSize() {
+			select {
+			case next, ok := <-e.ch:
+				if !ok {
+					break fill
+				}
+				batch = append(batch, next)
+			default:
+				break fill
+			}
+		}
+		if len(batch) == 1 {
+			e.xadd(batch[0])
+		} else {
+			e.xaddBatch(batch)
+		}
+	}
+}
+
+// xaddBatchSize is the most events a worker sends in one pipelined round trip.
+func (e *DurableEmitter) xaddBatchSize() int {
+	if e.cfg.XADDBatchSize > 0 {
+		return e.cfg.XADDBatchSize
+	}
+	return defaultXADDBatchSize
+}
+
+// xaddBatch sends one XADD per event in a single pipelined round trip, and
+// falls each event whose XADD failed (or that would not marshal) to the WAL,
+// exactly as xadd does for one event. Events are independent stream entries,
+// so a failure of one never affects the others.
+func (e *DurableEmitter) xaddBatch(events []metering.Event) {
+	if e.rdb == nil {
+		for _, ev := range events {
+			e.walOrLog(ev)
+		}
+		return
+	}
+
+	timeout := e.cfg.XADDTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	pipe := e.rdb.Pipeline()
+	sent := make([]metering.Event, 0, len(events))
+	cmds := make([]*redis.StringCmd, 0, len(events))
+	for _, ev := range events {
+		data, err := json.Marshal(ev)
+		if err != nil {
+			e.log.Error.Printf("emit: marshal event request_id=%s: %v", ev.RequestID, err)
+			e.walOrLog(ev)
+			continue
+		}
+		cmds = append(cmds, pipe.XAdd(ctx, &redis.XAddArgs{
+			Stream: e.cfg.StreamName,
+			Values: map[string]interface{}{"event": string(data)},
+		}))
+		sent = append(sent, ev)
+	}
+	if len(cmds) == 0 {
+		return
+	}
+	// An event is stored only when its XADD returned the new entry's id. A
+	// pipeline that could not reach Valkey at all (a refused dial) returns an
+	// error from Exec without setting one on each command, so an empty id
+	// counts as a failure too: never drop an event.
+	_, execErr := pipe.Exec(ctx)
+	for i, cmd := range cmds {
+		if cmd.Err() == nil && cmd.Val() != "" {
+			continue
+		}
+		err := cmd.Err()
+		if err == nil {
+			err = execErr
+		}
+		e.log.Warn.Printf("emit: xadd request_id=%s: %v — falling to WAL", sent[i].RequestID, err)
+		e.walOrLog(sent[i])
 	}
 }
 
