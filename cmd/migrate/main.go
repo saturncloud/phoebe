@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -42,6 +44,29 @@ func migrateDSN(dsn string) string {
 	return dsn
 }
 
+// redactDSN returns err's message with dsn's password replaced by "xxxxx".
+// golang-migrate puts the whole database URL, password included, into its open
+// errors (issue #137), so every error that may carry the DSN goes through this
+// before it is logged. The password can appear raw, URL-escaped, or escaped by
+// %q, so all three forms are replaced.
+func redactDSN(err error, dsn string) string {
+	msg := err.Error()
+	u, perr := url.Parse(dsn)
+	if perr != nil || u.User == nil {
+		return msg
+	}
+	pw, ok := u.User.Password()
+	if !ok || pw == "" {
+		return msg
+	}
+	quoted := strconv.Quote(pw)
+	forms := []string{pw, url.UserPassword("", pw).String()[1:], quoted[1 : len(quoted)-1]}
+	for _, f := range forms {
+		msg = strings.ReplaceAll(msg, f, "xxxxx")
+	}
+	return msg
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
@@ -62,20 +87,20 @@ func main() {
 
 	m, err := migrate.NewWithSourceInstance("iofs", src, migrateDSN(dsn))
 	if err != nil {
-		log.Fatalf("migrate: init: %v", err)
+		log.Fatalf("migrate: init: %s", redactDSN(err, dsn))
 	}
 	defer func() { _, _ = m.Close() }()
 
 	switch cmd {
 	case "up":
 		if err := m.Up(); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-			log.Fatalf("migrate: up: %v", err)
+			log.Fatalf("migrate: up: %s", redactDSN(err, dsn))
 		}
 		printVersion(m, "up complete")
 	case "down":
 		// Single-step rollback (down migrations are destructive; never all-at-once).
 		if err := m.Steps(-1); err != nil && !errors.Is(err, migrate.ErrNoChange) {
-			log.Fatalf("migrate: down: %v", err)
+			log.Fatalf("migrate: down: %s", redactDSN(err, dsn))
 		}
 		printVersion(m, "down one step complete")
 	case "version":

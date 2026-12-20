@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -69,6 +70,12 @@ type Settings struct {
 	// only fairness/capacity limits for otherwise authorized, valid requests.
 	Admission AdmissionSettings `yaml:"admission"`
 
+	// Videos configures the hand-off of the org host's /v1/videos requests
+	// to the phoebe-videos service. OFF by default (empty serviceUrl): video
+	// requests served from this cluster answer 404. The shared token comes
+	// from PHOEBE_VIDEOS_TOKEN.
+	Videos VideosSettings `yaml:"videos"`
+
 	// --- Parsed settings (populated by parse) ---
 
 	ListenAddr  string        `yaml:"-"`
@@ -97,7 +104,10 @@ type ProtectionSettings struct {
 	StreamStallTimeoutStr string        `yaml:"streamStallTimeout"`
 	StreamStallTimeout    time.Duration `yaml:"-"`
 	// MaxStreamDurationStr bounds a whole request, from arrival to the last
-	// response byte, including any wake hold.
+	// response byte, including any wake hold. One request is exempt: a video
+	// content download (GET /v1/videos/{id}/content), a stored file that
+	// cannot be resumed; the stall bounds still apply to it
+	// (proxy.exemptFromMaxStreamDuration).
 	MaxStreamDurationStr string        `yaml:"maxStreamDuration"`
 	MaxStreamDuration    time.Duration `yaml:"-"`
 	// MaxResponseBufferBytesPerStream caps the response bytes phoebe holds in
@@ -393,6 +403,12 @@ type IOLogSettings struct {
 	MaxBodyBytes int `yaml:"maxBodyBytes"`
 }
 
+// VideosSettings is the YAML shape for the video hand-off.
+type VideosSettings struct {
+	// ServiceURL is the phoebe-videos Service, http://host:port.
+	ServiceURL string `yaml:"serviceUrl"`
+}
+
 // GatewaySettings is the YAML shape for the TF gateway resolution path.
 //
 // FAIL CLOSED: Enabled defaults to false, and enabling without a Namespace is
@@ -434,6 +450,13 @@ type GatewaySettings struct {
 	// resolved in main); legacy-enabled with NEITHER set is a startup error.
 	// Ignored in registry mode.
 	DatabaseURL string `yaml:"databaseUrl"`
+
+	// SharedBaseURL is the shared tier's public base URL
+	// (https://inference.<domain>/v1), named in the org host's
+	// wrong_endpoint_host refusal when a shared model is sent there (issue
+	// #71). Optional: empty leaves the URL out of the message. Must be an
+	// https URL when set.
+	SharedBaseURL string `yaml:"sharedBaseURL"`
 }
 
 // WakeSettings is the YAML shape for wake-from-zero actuation. Both shared
@@ -443,8 +466,10 @@ type WakeSettings struct {
 	// directly without a readiness wait.
 	Enabled bool `yaml:"enabled"`
 
-	// AtlasURL is the in-cluster Atlas base URL. Atlas validates the endpoint
-	// and performs the ordered worker-readiness-Planner transition.
+	// AtlasURL is the Atlas base URL. Atlas validates the endpoint and
+	// performs the ordered worker-readiness-Planner transition. It must be
+	// https, Atlas's external URL, on the hub too (atlastoken.CheckAtlasURL);
+	// otherwise wake is disabled.
 	AtlasURL string `yaml:"atlasURL"`
 
 	// TimeoutStr bounds how long a single wake may hold the woken request
@@ -847,6 +872,12 @@ func (g *GatewaySettings) parse() error {
 	}
 	if g.Port < 1 || g.Port > 65535 {
 		return fmt.Errorf("gateway.port %d out of range [1,65535]", g.Port)
+	}
+	if g.SharedBaseURL != "" {
+		u, err := url.Parse(g.SharedBaseURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("gateway.sharedBaseURL %q must be an https URL (for example https://inference.<domain>/v1)", g.SharedBaseURL)
+		}
 	}
 	return nil
 }

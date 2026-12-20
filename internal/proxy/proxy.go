@@ -151,6 +151,16 @@ type Server struct {
 	// gateway-marked requests fail closed with 503. Set via WithGateway.
 	gateway *gatewayRoute
 
+	// orgHosts wires the org-host path (orghost.go, issue #71). nil = org
+	// hosts off: org-host-marked requests fail closed with 503.
+	orgHosts *orgHostRoute
+
+	// videos hands the org host's /v1/videos requests to phoebe-videos.
+	// nil = video generation off on this cluster: local video requests
+	// answer 404 (a create for an endpoint on another cluster is still
+	// forwarded). Set via WithVideos.
+	videos *videosRoute
+
 	// admitter is the distributed shared-inference physical-capacity gate. nil means
 	// the feature is disabled. It runs only after trusted org/model resolution
 	// and model binding, and before any engine request.
@@ -299,6 +309,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withRequestStart(r.Context(), time.Now()))
 	id := identity.FromRequest(r)
+	if id.OrgHost {
+		// Org-host requests answer every retryable 503 (wake, cold holds,
+		// request-buffer budget) with the full OpenAI error object. Set
+		// before any context is derived, so every later one inherits it.
+		r = r.WithContext(withOrgHostErrors(r.Context()))
+	}
 	// The legacy quota headers feed only a log diagnostic on the admission path
 	// (R8 cutover); record their presence now, because the strip below removes
 	// them. Without an admitter the diagnostic can never fire, so skip the
@@ -380,6 +396,9 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		handlerDone = true
 		maxDurationMu.Unlock()
 	}()
+	// A video content download stops the timer once it is checked (the one
+	// exemption, exemptFromMaxStreamDuration).
+	ctx = withMaxStreamDurationExempt(ctx, func() { maxDuration.Stop() })
 	r = r.WithContext(ctx)
 	stallGuard := newStallGuardWriter(w, prot.StreamStallTimeout, cancel)
 	w = stallGuard
@@ -454,11 +473,36 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// attempt without usage as unbilled work (UNEXPLAINED MISSING-USAGE).
 	metered := r.Method == http.MethodPost && inferenceRequestPathAllowed(routePath)
 
+	// ORG HOST (issue #71): <label>-inference.<domain>, one org's dedicated
+	// endpoints. Checked FIRST, so an org-host mark together with any other
+	// route's mark is refused rather than handled as the other route.
+	// serveOrgHost resolves the endpoint from the registry and fills id from
+	// the row; on true the request continues down the dedicated path below
+	// exactly like a per-endpoint route.
+	if id.OrgHost {
+		if !s.serveOrgHost(w, r, &id, routePath, pathCanonical) {
+			return
+		}
+	} else if id.EndpointScopePresent {
+		// The endpoint scope is stamped only by the org-host ForwardAuth and
+		// blanked on every other route; anywhere else the edge is broken.
+		s.log.Error.Printf("refusing %s on a request that is not an org-host request (edge contract broken)", identity.HeaderEndpointScope)
+		writeClientError(w, "", http.StatusForbidden, orgHostConflictingRoute)
+		return
+	}
+
 	if id.Gateway {
+		// GET /v1/models (issue #109) is answered here, from the registry,
+		// before the inference-only gate below; every other method on it
+		// keeps that gate's 404 (serveGatewayModels).
+		if pathCanonical && routePath == "/v1/models" {
+			s.serveGatewayModels(w, r, id)
+			return
+		}
 		if !pathCanonical || !gatewayRequestAllowed(r.Method, routePath) {
 			s.log.Warn.Printf("gateway: refusing route outside public inference surface method=%s raw_path=%q canonical=%v org_id=%q",
 				r.Method, r.URL.RawPath, pathCanonical, id.OrgID)
-			http.Error(w, "not found", http.StatusNotFound)
+			writeClientError(w, "", http.StatusNotFound, gatewayUnknownPath)
 			return
 		}
 		// Preflight is answered LOCALLY: phoebe writes 204 and no OPTIONS is
@@ -474,7 +518,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		// pins the non-support so it stays a decision rather than an accident.
 		if r.Method == http.MethodOptions {
 			if id.OrgID == "" {
-				http.Error(w, "forbidden", http.StatusForbidden)
+				writeClientError(w, "", http.StatusForbidden, gatewayForbidden)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -1039,7 +1083,11 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// is retried once. Successful responses remain streaming because the
 	// transport buffers only candidate 404/503 responses.
 	if s.wakeEnabled(id) && inferenceRequestPathAllowed(routePath) {
-		wakeTransport = s.newWakeTransport(rp.Transport, upstream, id, wakeServedModel, requestID, admitted)
+		// A wake route forwards through wakeUpstreamTransport, not the
+		// upstreamTransport newUpstreamProxy set: it has the same connection
+		// pool and also the short dial timeout, so a frontend that drops the
+		// connection starts the wake after wakeDialTimeout, not after 30 s.
+		wakeTransport = s.newWakeTransport(wakeUpstreamTransport, upstream, id, wakeServedModel, requestID, admitted)
 		rp.Transport = wakeTransport
 	}
 	// A bound dedicated route with no wake path answers its cold response as

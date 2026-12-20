@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ type pushSettings struct {
 
 	// ManagerURL is the base URL of the manager. The endpoint path
 	// (/customer/metered-usage) is appended by this binary.
+	// It must be https (checkManagerURL); "" means not connected.
 	ManagerURL string `yaml:"managerURL"`
 
 	// PushTrailingHours is N in the default window: how many complete trailing hours
@@ -61,7 +63,10 @@ type pushSettings struct {
 
 // loadConfig reads the YAML settings file, applies rating.DefaultConfig for the pool,
 // overlays DATABASE_URL from the env, and resolves the push knobs. A missing settings
-// file is tolerated (all defaults + env), so the binary can run env-only.
+// file is an error: the chart always renders and mounts it, so a missing file is a
+// broken mount or a wrong -f, and treating it as "no manager URL" would turn that
+// into a silent not-connected success. Only managerURL "" in a file that exists
+// means not connected.
 func loadConfig(path string) (rating.Config, pushOptions, error) {
 	cfg := rating.DefaultConfig()
 	opts := pushOptions{
@@ -70,11 +75,11 @@ func loadConfig(path string) (rating.Config, pushOptions, error) {
 	}
 
 	var s pushSettings
-	if data, err := os.ReadFile(path); err == nil {
-		if err := yaml.UnmarshalStrict(data, &s); err != nil {
-			return cfg, opts, err
-		}
-	} else if !os.IsNotExist(err) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg, opts, fmt.Errorf("read settings file: %w", err)
+	}
+	if err := yaml.UnmarshalStrict(data, &s); err != nil {
 		return cfg, opts, err
 	}
 
@@ -111,8 +116,37 @@ func loadConfig(path string) (rating.Config, pushOptions, error) {
 	// DATABASE_URL (Atlas convention) is the authoritative Postgres source.
 	cfg.DatabaseURL = os.Getenv("DATABASE_URL")
 	opts.debug = s.Debug
+	if err := checkManagerURL(s.ManagerURL); err != nil {
+		return cfg, opts, err
+	}
 	opts.managerURL = s.ManagerURL
 	return cfg, opts, nil
+}
+
+// checkManagerURL refuses a manager URL that is not https. The request carries
+// the install's SATURN_TOKEN and its usage, so it must never travel in clear
+// text, to any host. "" is allowed: it means the install is not connected.
+// Tests use an https stub (httptest.NewTLSServer), as phoebe's other https-only
+// clients do (internal/atlastoken CheckAtlasURL).
+func checkManagerURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("manager URL %q is not a valid URL: %w", raw, err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("manager URL %q has no scheme or host; it must be an https:// URL such as https://manager.saturnenterprise.io", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		return fmt.Errorf("manager URL %q uses http; it must be https, because the request carries the install's token and usage", raw)
+	default:
+		return fmt.Errorf("manager URL %q has scheme %q; it must be https", raw, u.Scheme)
+	}
 }
 
 // resolveWindows returns the list of hour-aligned window_start values to snapshot,

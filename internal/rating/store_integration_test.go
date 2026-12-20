@@ -74,6 +74,8 @@ func ratingSchemaDDL(t *testing.T) string {
 		"../../migrations/0011_rated_usage_quantities_only.up.sql",
 		// 0012: parked_usage (the rater parks conflicts), pushed_usage, pushed_hour.
 		"../../migrations/0012_parked_and_pushed_usage.up.sql",
+		// 0016: the settled_* columns on parked_usage (ListParked reads them).
+		"../../migrations/0016_parked_usage_settled.up.sql",
 	} {
 		ddl, err := os.ReadFile(f)
 		if err != nil {
