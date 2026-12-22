@@ -378,85 +378,21 @@ func TestIntegration_VideoParkedRowsAreListedAndAPrunedHourIsNeverReAggregated(t
 	}
 }
 
-// 0018 down refuses while video usage is parked or not yet accepted by the
-// manager, and otherwise round-trips (down, then up again). A token-only push
-// of the hour (pushed_hour stamped, no video pushed_usage row) does not count
-// as the video being accepted.
-func TestIntegration_Migration0018DownRefusesWhileVideoUsageIsParkedOrUnsent(t *testing.T) {
+// 0018 down drops what 0018 up creates, and up applied again gives the token
+// ids an install already recorded in pushed_usage kind 'token' (the reason
+// for the column's default).
+func TestIntegration_Migration0018DownAndUpAgain(t *testing.T) {
 	db := openRatingSchema(t, "phoebe_video_m0018_it")
-	vseed(t, db, vrow(nil), vrow(func(r *vbRow) { r.resolution = "480p" }),
-		vrow(func(r *vbRow) { r.resource = "res-2"; r.org = "org-2" }),
-		vrow(func(r *vbRow) { r.resource = "res-2" }))
-	vaggregate(t, db, itHour, itHour.Add(time.Hour))
-	down := readMigration(t, "0018_rated_video_usage.down.sql")
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "unresolved") {
-		t.Fatalf("down with parked video usage: err = %v, want the refusal", err)
-	}
-	exec(t, db, `UPDATE parked_video_usage SET resolved_at = now()`)
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "never accepted") {
-		t.Fatalf("down with unsent video usage: err = %v, want the refusal", err)
-	}
-	// A token-only accepted push: the previous release's token-push stamps
-	// pushed_hour and records only token ids.
-	exec(t, db, `INSERT INTO pushed_hour (window_start, pushed_at) VALUES ('`+itHour.Format(time.RFC3339)+`', now() + interval '1 minute')`)
-	exec(t, db, `INSERT INTO pushed_usage (window_start, usage_id, kind, auth_id, owner_type, owner_id, resource_id, model_id, serving_mode)
-		VALUES ('`+itHour.Format(time.RFC3339)+`', repeat('b', 64), 'token', 'a', '', '', 'r', 'm', 'dedicated')`)
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "never accepted") {
-		t.Fatalf("down after a token-only push: err = %v, want the refusal", err)
-	}
-	// Ids recorded only as intent (RecordIntent before a send that failed):
-	// pushed_at after the hour's last acceptance. Not accepted.
-	insertVideoIDs := func(at, limit string) {
-		exec(t, db, `INSERT INTO pushed_usage (window_start, usage_id, kind, auth_id, owner_type, owner_id, resource_id,
-			model_id, serving_mode, pushed_at)
-			SELECT window_start, usage_id, 'video', auth_id, owner_type, owner_id, resource_id, model_id,
-			       serving_mode, `+at+`
-			  FROM rated_video_usage ORDER BY id LIMIT `+limit+`
-			ON CONFLICT ON CONSTRAINT pushed_usage_pk DO UPDATE SET pushed_at = EXCLUDED.pushed_at`)
-	}
-	insertVideoIDs("now() + interval '1 hour'", "ALL")
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "never accepted") {
-		t.Fatalf("down with intent-only video ids: err = %v, want the refusal", err)
-	}
-	// Accepted with the hour's push, but only one of the identity's two
-	// grains (720p and 480p): the other was never sent.
-	exec(t, db, `DELETE FROM pushed_usage WHERE kind = 'video'`)
-	insertVideoIDs("(SELECT pushed_at FROM pushed_hour)", "1")
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "never accepted") {
-		t.Fatalf("down with one of two grains accepted: err = %v, want the refusal", err)
-	}
-	// Accepted with the hour's push: one grain's own id plus some OTHER id of
-	// the same identity (a held older record). The other grain's id is
-	// missing, and a per-identity count would have let it pass.
-	exec(t, db, `INSERT INTO pushed_usage (window_start, usage_id, kind, auth_id, owner_type, owner_id, resource_id,
-		model_id, serving_mode, pushed_at)
-		SELECT window_start, repeat('f', 64), 'video', auth_id, owner_type, owner_id, resource_id, model_id,
-		       serving_mode, (SELECT pushed_at FROM pushed_hour)
-		  FROM rated_video_usage ORDER BY id LIMIT 1`)
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "never accepted") {
-		t.Fatalf("down with a sibling id standing in for a grain: err = %v, want the refusal", err)
-	}
-	// Every grain accepted with the hour's push, but the stand-in id is a
-	// record the rater removed (tombstone) that the manager still holds.
-	insertVideoIDs("(SELECT pushed_at FROM pushed_hour)", "ALL")
-	exec(t, db, `INSERT INTO video_reconcile_deletion (window_start, usage_id, auth_id, owner_type, owner_id,
-		resource_id, model_id, serving_mode, reason)
-		SELECT window_start, usage_id, auth_id, owner_type, owner_id, resource_id, model_id, serving_mode, 'reconcile'
-		  FROM pushed_usage WHERE usage_id = repeat('f', 64)`)
-	if _, err := db.Exec(down); err == nil || !strings.Contains(err.Error(), "still held by the manager") {
-		t.Fatalf("down with a removed record still at the manager: err = %v, want the refusal", err)
-	}
-	exec(t, db, `DELETE FROM pushed_usage WHERE usage_id = repeat('f', 64)`)
-	exec(t, db, down)
-	var left int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM pushed_usage`).Scan(&left); err != nil || left != 1 {
-		t.Fatalf("pushed_usage rows after down = %d (err %v), want only the token row", left, err)
-	}
+	exec(t, db, readMigration(t, "0018_rated_video_usage.down.sql"))
+	exec(t, db, `INSERT INTO pushed_usage (window_start, usage_id, auth_id, owner_type, owner_id, resource_id, model_id, serving_mode)
+		VALUES ('`+itHour.Format(time.RFC3339)+`', repeat('b', 64), 'a', '', '', 'r', 'm', 'dedicated')`)
 	exec(t, db, readMigration(t, "0018_rated_video_usage.up.sql"))
 	var kind string
 	if err := db.QueryRow(`SELECT kind FROM pushed_usage`).Scan(&kind); err != nil || kind != "token" {
-		t.Fatalf("kind after up = %q (err %v), want the 'token' default", kind, err)
+		t.Fatalf("kind of an existing row after up = %q (err %v), want 'token'", kind, err)
 	}
+	vseed(t, db, vrow(nil))
+	vaggregate(t, db, itHour, itHour.Add(time.Hour))
 }
 
 // An hour older than the video reach is never re-rated for video: its jobs

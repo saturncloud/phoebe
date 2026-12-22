@@ -434,7 +434,7 @@ func aggregateVideoWindow(ctx context.Context, tx *sql.Tx, start, end time.Time)
 // this pass tombstones changed ids. Both run in one transaction, so no reader
 // sees one half. The id is computed by the same function
 // token-push sends with (meteredusage.VideoUsageID), here, once, so the
-// tombstones and 0018 down's guard can match records by id. A rollup whose id
+// tombstones can match records by id. A rollup whose id
 // changes (the grain kept its row but got a new org_id) leaves a 'regrained'
 // tombstone for its old id. An id that is live again loses its tombstone, so
 // a tombstone never releases a record the rater still produces. It returns the

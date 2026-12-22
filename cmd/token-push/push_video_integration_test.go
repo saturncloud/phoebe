@@ -102,7 +102,7 @@ func TestIntegration_AnAlreadySentVideoRecordIsHeldWhileParkedThenResent(t *test
 				len(req.Records), len(req.VideoRecords), req.Held, videoID)
 		}
 		// A held id keeps the pushed_at of the push that sent the record:
-		// pushed_at says when the manager last received it (0018 down).
+		// pushed_at says when the manager last received it.
 		var heldAt time.Time
 		if err := db.QueryRow(`SELECT pushed_at FROM pushed_usage WHERE usage_id = $1`, videoID).Scan(&heldAt); err != nil || !heldAt.Equal(sentAt) {
 			t.Fatalf("push %d: held id pushed_at %s (err %v), want %s kept", i, heldAt, err, sentAt)
