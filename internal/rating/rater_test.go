@@ -14,15 +14,19 @@ import (
 type fakeStore struct {
 	// unratedVideoHours is UnratedVideoHours' answer.
 	unratedVideoHours int64
-	res               AggregateResult
-	calls             int
-	gotStart          time.Time
-	gotEnd            time.Time
-	returnsError      error
-	parkedHours       []time.Time
-	parked            []Parked
-	settled           []Parked
-	windows           [][2]time.Time
+	// unratedVideoHourList is ListUnratedVideoHours' answer; RateVideoHour
+	// rates (removes) one hour of it, and videoRated records the calls.
+	unratedVideoHourList []time.Time
+	videoRated           []time.Time
+	res                  AggregateResult
+	calls                int
+	gotStart             time.Time
+	gotEnd               time.Time
+	returnsError         error
+	parkedHours          []time.Time
+	parked               []Parked
+	settled              []Parked
+	windows              [][2]time.Time
 	// catch-up state and the never-rated hours NeverRatedHours filters.
 	catchUp    CatchUpState
 	neverRated []time.Time
@@ -44,6 +48,25 @@ func (f *fakeStore) CatchUpState(context.Context) (CatchUpState, error) {
 }
 func (f *fakeStore) UnratedVideoHours(context.Context, time.Time, time.Time) (int64, error) {
 	return f.unratedVideoHours, nil
+}
+func (f *fakeStore) ListUnratedVideoHours(context.Context, time.Time, time.Time) ([]time.Time, error) {
+	return f.unratedVideoHourList, nil
+}
+func (f *fakeStore) RateVideoHour(_ context.Context, h time.Time) (VideoAggregateResult, error) {
+	f.videoRated = append(f.videoRated, h)
+	var left []time.Time
+	for _, u := range f.unratedVideoHourList {
+		if !u.Equal(h) {
+			left = append(left, u)
+		}
+	}
+	f.unratedVideoHourList = left
+	f.unratedVideoHours = int64(len(left))
+	return VideoAggregateResult{RollupsWritten: 1, EventsAggregated: 1}, nil
+}
+func (f *fakeStore) CompleteVideoCatchUp(context.Context) error {
+	f.catchUp.VideoDone = true
+	return nil
 }
 
 func (f *fakeStore) NeverRatedHours(_ context.Context, notBefore, before time.Time, limit int) ([]time.Time, error) {
@@ -398,7 +421,7 @@ func TestRun_RoutineRunPagesOnNeverRatedVideoInReach(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, _, _ := captureLogger()
-			f := &fakeStore{unratedVideoHours: 3, catchUp: CatchUpState{Done: tc.done}}
+			f := &fakeStore{unratedVideoHours: 3, catchUp: CatchUpState{Done: tc.done, VideoDone: tc.done}}
 			res, err := New(f, l).Run(context.Background(), start, end, tc.explicit)
 			if err != nil {
 				t.Fatal(err)
@@ -407,5 +430,33 @@ func TestRun_RoutineRunPagesOnNeverRatedVideoInReach(t *testing.T) {
 				t.Fatalf("unrated in reach %d (anomaly %v), want %d", res.Video.UnratedInReachHours, res.HasAnomaly(), tc.want)
 			}
 		})
+	}
+}
+
+// Migration 0018 on an install whose token catch-up completed before video
+// was rated: the first routine run rates, video only, every hour in the reach
+// with never-rated video jobs, except an hour with a video park settled by
+// hand, marks the video catch-up done, and does not page for the hours it
+// rated. Later runs do not run it again.
+func TestRun_TheFirstRoutineRunAfter0018RatesNeverRatedVideoOnce(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	start, end := now.Add(-24*time.Hour), now
+	old1, old2, settledH := now.Add(-5*24*time.Hour), now.Add(-3*24*time.Hour), now.Add(-2*24*time.Hour)
+	l, _, _ := captureLogger()
+	f := &fakeStore{catchUp: CatchUpState{Done: true}, unratedVideoHourList: []time.Time{old1, old2, settledH},
+		unratedVideoHours: 3, settled: []Parked{{Kind: KindVideo, WindowStart: settledH, SettledAt: now}}}
+	res, err := New(f, l).Run(context.Background(), start, end, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.videoRated) != 2 || !f.videoRated[0].Equal(old1) || !f.videoRated[1].Equal(old2) || !f.catchUp.VideoDone {
+		t.Fatalf("rated %v, video catch-up done %v; want %v and %v rated, done", f.videoRated, f.catchUp.VideoDone, old1, old2)
+	}
+	if res.Video.RollupsWritten != 2 || res.Video.UnratedInReachHours != 1 {
+		t.Fatalf("video %+v; want 2 rollups and only the settled hour left unrated", res.Video)
+	}
+	f.videoRated = nil
+	if _, err := New(f, l).Run(context.Background(), start, end, false); err != nil || len(f.videoRated) != 0 {
+		t.Fatalf("second run rated %v (err %v); want nothing: the video catch-up runs once", f.videoRated, err)
 	}
 }

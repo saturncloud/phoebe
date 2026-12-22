@@ -3,9 +3,6 @@
 -- hour, and cmd/token-push sends each hour's rollups to the manager as
 -- kind "video" records. Quantities only: the manager prices (billing-design.md
 -- D1).
---
--- EXPAND ONLY. Three new tables, and one column with a default on pushed_usage,
--- so the previous release's rater and token-push keep working unchanged.
 
 -- rated_video_usage: one row per grain
 --   (auth_id, owner_type, owner_id, resource_id, model_id, serving_mode,
@@ -82,8 +79,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS rated_video_usage_usage_id_uq ON rated_video_u
 -- held. A parked identity's ids are held by the
 -- park whatever their tombstone says, so `reason` is an audit label, not read
 -- by token-push. deleted_at is the latest removal. The rater removes a
--- tombstone when its id is live again. NEVER pruned: one small row per removed record, and
--- 0018 down reads them to refuse while the manager still holds one.
+-- tombstone when its id is live again. NEVER pruned: one small row per removed
+-- record.
 CREATE TABLE IF NOT EXISTS video_reconcile_deletion (
     window_start  TIMESTAMPTZ   NOT NULL,
     usage_id      CHAR(64)      NOT NULL,
@@ -147,6 +144,17 @@ CREATE INDEX IF NOT EXISTS parked_video_usage_resolved_at_ix
 -- or held-back identity holds only the records of its own kind. A token
 -- identity and a video identity can share (auth, owner, resource, model,
 -- serving mode); without the kind, parking one would hold the other's records
--- that should be deleted by absence. The previous release's token-push writes
--- token rows without naming the column, so the default is 'token'.
+-- that should be deleted by absence. The DEFAULT 'token' is there because
+-- existing rows need it to get a value: every row written before this
+-- migration is a token id. token-push names the kind on every row it writes.
 ALTER TABLE pushed_usage ADD COLUMN IF NOT EXISTS kind VARCHAR(16) NOT NULL DEFAULT 'token';
+
+-- rater_state.video_catchup_completed_at: the rater's one-time video catch-up
+-- (internal/rating, Aggregator.Run). An install that ran phoebe-videos before
+-- this migration has video_billing_event rows nobody rated, and its token
+-- catch-up (0015) has usually completed already, so nothing else would rate
+-- the ones older than the trailing window. NULL after this migration: the
+-- first routine rater run once the token catch-up is done rates every video
+-- hour inside the video reach (29 days) that holds never-rated jobs, then sets
+-- it. Once set, the rater only reports never-rated video (exit 2).
+ALTER TABLE rater_state ADD COLUMN IF NOT EXISTS video_catchup_completed_at TIMESTAMPTZ;

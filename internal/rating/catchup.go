@@ -22,6 +22,10 @@ type CatchUpState struct {
 	Cursor time.Time
 	// Done is true once the catch-up found nothing left to rate.
 	Done bool
+	// VideoDone is true once the one-time video catch-up ran
+	// (rater_state.video_catchup_completed_at, migration 0018; see
+	// Aggregator.Run).
+	VideoDone bool
 }
 
 // CatchUpResult summarises one run's catch-up.
@@ -136,15 +140,16 @@ func addResults(a, b AggregateResult) AggregateResult {
 
 // CatchUpState implements Store. No row means the catch-up has not started.
 func (s *PostgresStore) CatchUpState(ctx context.Context) (CatchUpState, error) {
-	var cursor, completed sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT catchup_cursor, catchup_completed_at FROM rater_state`).Scan(&cursor, &completed)
+	var cursor, completed, videoCompleted sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT catchup_cursor, catchup_completed_at, video_catchup_completed_at FROM rater_state`).
+		Scan(&cursor, &completed, &videoCompleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CatchUpState{}, nil
 	}
 	if err != nil {
 		return CatchUpState{}, fmt.Errorf("rating: read rater_state: %w", err)
 	}
-	st := CatchUpState{Done: completed.Valid}
+	st := CatchUpState{Done: completed.Valid, VideoDone: videoCompleted.Valid}
 	if cursor.Valid {
 		st.Cursor = cursor.Time.UTC()
 	}
@@ -231,6 +236,15 @@ func (s *PostgresStore) RecordCatchUpProgress(ctx context.Context, hour time.Tim
 }
 
 // CompleteCatchUp implements Store.
+// CompleteVideoCatchUp implements Store.
+func (s *PostgresStore) CompleteVideoCatchUp(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO rater_state (video_catchup_completed_at) VALUES (now())
+		ON CONFLICT (singleton) DO UPDATE SET video_catchup_completed_at = now()`); err != nil {
+		return fmt.Errorf("rating: mark video catch-up complete: %w", err)
+	}
+	return nil
+}
+
 func (s *PostgresStore) CompleteCatchUp(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO rater_state (catchup_completed_at) VALUES (now())
 		ON CONFLICT (singleton) DO UPDATE SET catchup_completed_at = now()`); err != nil {

@@ -55,6 +55,9 @@ with the Atlas schema; they live in phoebe's own database.
   hours that were never rated (an install that ran with the rater suspended).
   `catchup_cursor` is the last hour it rated; `catchup_completed_at` is set when
   nothing is left, after which the rater rates only its trailing window.
+  `video_catchup_completed_at` (0018) is set once the rater's one-time video
+  catch-up has rated every video hour in the 29-day reach that held never-rated
+  jobs.
 - **`video_job`, `video_billing_event`** — video generation jobs and their raw
   metering records, written only by phoebe-videos (`cmd/videos`). The reaper
   deletes the files 24 hours after a job finishes and both rows 30 days after
@@ -93,7 +96,7 @@ golang-migrate up/down pairs, applied in version order:
 | 0015 | `0015_rater_state.{up,down}.sql` | `rater_state` (one row: the rater's one-time catch-up cursor and completion time; the catch-up rates every billing_event hour before the trailing window with no rated_usage or parked_usage row, oldest first, a bounded number per run) |
 | 0016 | `0016_parked_usage_settled.{up,down}.sql` | `settled_at`, `settled_by`, `settle_reason` (nullable) on `parked_usage`: `phoebe-rater -settle-parked` records that an operator settled a parked row by hand (Hugo, 2026-10-27), setting them with `resolved_at` and keeping the row. Expand step. Down drops the columns; settled rows stay resolved, only who and why is lost |
 | 0017 | `0017_video_jobs.{up,down}.sql` | `video_job` (one row per `/v1/videos` job, read and written only by phoebe-videos) and `video_billing_event` (one row per finished job: the raw video metering record). Numbered 0017 because billing-push owns 0013 to 0016 (issue #13 rebuild); rating and pushing video usage are billing-push's |
-| 0018 | `0018_rated_video_usage.{up,down}.sql` | `rated_video_usage` (with each rollup's wire `usage_id`), `parked_video_usage` (with `settled_at`, `settled_by`, `settle_reason`) and `video_reconcile_deletion` (the video rollup, its parked conflicts, and the rater's tombstones), and `pushed_usage.kind` (default `'token'`). Down refuses while video usage is parked, while any rollup's usage_id is not yet accepted by the manager, or while the manager still holds a record the rater removed |
+| 0018 | `0018_rated_video_usage.{up,down}.sql` | `rated_video_usage` (with each rollup's wire `usage_id`), `parked_video_usage` (with `settled_at`, `settled_by`, `settle_reason`) and `video_reconcile_deletion` (the video rollup, its parked conflicts, and the rater's tombstones); `pushed_usage.kind` (default `'token'`, which existing rows need to get a value); and `rater_state.video_catchup_completed_at` (the one-time video catch-up). Down drops them |
 
 `embed.go` embeds these into the `migrations` package; `cmd/migrate` applies them.
 
@@ -458,16 +461,18 @@ Fix the migration (or run
 
 ### Rollout order for migration 0018
 
-Expand only: three new tables and a column with a default. The manager accepts
-kind `video` since `prod-2026.12.17` (saturn-aws-manager#354), so no manager
-deploy waits on this. phoebe's rater, token-push and phoebe-videos ship
-together, after `cmd/migrate up`. token-push lists `video` in `kinds` only for
-hours that have video of their own or had video sent before, so an install with
-no video keeps sending `["token"]`.
+The manager accepts kind `video` since `prod-2026.12.17` (saturn-aws-manager#354),
+so no manager deploy waits on this. phoebe's rater, token-push and phoebe-videos
+ship together, after `cmd/migrate up`. token-push lists `video` in `kinds` only
+for hours that have video of their own or had video sent before, so an install
+with no video keeps sending `["token"]`.
 
-To migrate down, suspend the token-push and rater CronJobs, run the current
-token-push once by hand, then run `migrate down`. The 0018 down guard refuses
-while video usage is parked, while a rollup's `usage_id` was not accepted by
-the manager since it was last rated, or while the manager still holds a video
-record the rater removed; its message says which. Re-send the hours it names
-with `token-push -since ... -until ...` and run it again.
+An install that ran phoebe-videos on 0017 before video was rated (for example
+the `2026.08.01-36` build) has `video_billing_event` rows nothing rated. 0018
+adds `rater_state.video_catchup_completed_at` (NULL): the first routine rater
+run after the token catch-up is done rates, video only, every hour inside the
+29-day video reach that holds never-rated video jobs, once, and sets it. No
+operator step is needed. Jobs older than the reach are already past
+phoebe-videos' pruning.
+
+0018 down drops the three video tables, `pushed_usage.kind` and the marker.

@@ -80,6 +80,8 @@ func ratingSchemaDDL(t *testing.T) string {
 		// rated_video_usage and parked_video_usage (the video rollup writes
 		// them), with parked_video_usage's settled_* columns.
 		"../../migrations/0017_video_jobs.up.sql",
+		// 0015: rater_state, which 0018 adds the video catch-up marker to.
+		"../../migrations/0015_rater_state.up.sql",
 		"../../migrations/0018_rated_video_usage.up.sql",
 	} {
 		ddl, err := os.ReadFile(f)

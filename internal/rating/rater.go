@@ -164,6 +164,18 @@ func (a *Aggregator) Run(ctx context.Context, windowStart, windowEnd time.Time, 
 		if err != nil {
 			return res, err
 		}
+		if st.Done && !st.VideoDone {
+			// ONE-TIME VIDEO CATCH-UP (migration 0018). An install that ran
+			// phoebe-videos before video was rated has video_billing_event
+			// rows nobody rated, and its token catch-up has usually
+			// completed already. Rate, video only, every hour inside the
+			// reach that holds never-rated jobs, once, then mark it done.
+			v, err := a.videoCatchUp(ctx, floor, windowStart, settled)
+			if err != nil {
+				return res, err
+			}
+			res.Video = res.Video.add(v)
+		}
 		n := int64(0)
 		if st.Done {
 			n, err = a.store.UnratedVideoHours(ctx, floor, windowStart)
@@ -294,6 +306,42 @@ func (a *Aggregator) aggregateAndLog(ctx context.Context, windowStart, windowEnd
 	a.log.Info.Printf("rating: window %s aggregated %d events into %d rollups; %d identity-hour(s) parked", w, ar.EventsAggregated, ar.RollupsWritten, ar.ParkedWritten)
 	a.logVideo(w, ar.Video, windowExplicit)
 	return ar, nil
+}
+
+// videoCatchUp rates, video only, every hour in [floor, before) that holds
+// never-rated video jobs, except hours with a video park settled by hand
+// (never re-aggregated, as for tokens), and marks the video catch-up done.
+func (a *Aggregator) videoCatchUp(ctx context.Context, floor, before time.Time, settled []Parked) (VideoAggregateResult, error) {
+	var total VideoAggregateResult
+	settledHour := map[time.Time]bool{}
+	for _, p := range settled {
+		if p.Kind == KindVideo {
+			settledHour[p.WindowStart.UTC()] = true
+		}
+	}
+	hours, err := a.store.ListUnratedVideoHours(ctx, floor, before)
+	if err != nil {
+		return total, err
+	}
+	rated := 0
+	for _, h := range hours {
+		if settledHour[h] {
+			continue
+		}
+		v, err := a.store.RateVideoHour(ctx, h)
+		if err != nil {
+			return total, err
+		}
+		a.logVideo(h.Format(time.RFC3339), v, false)
+		total = total.add(v)
+		rated++
+	}
+	if err := a.store.CompleteVideoCatchUp(ctx); err != nil {
+		return total, err
+	}
+	a.log.Info.Printf("rating: video catch-up rated %d hour(s) between %s and %s that held never-rated video jobs, and is complete; token-push sends them as never-accepted hours",
+		rated, floor.Format(time.RFC3339), before.Format(time.RFC3339))
+	return total, nil
 }
 
 // logVideo logs what one video aggregation withheld, parked or deleted, at

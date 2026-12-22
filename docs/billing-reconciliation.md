@@ -176,7 +176,12 @@ of the video grain, so two values are two records, not a conflict.
   unresolved park, it logs them at ERROR and exits `2`. Those jobs are never
   billed automatically: export them before the 30-day prune, and settle them by
   hand through the manager's credit path.
-- Every routine run, once the one-time catch-up is done, also checks the hours
+- The first routine run after migration 0018, once the token catch-up is done,
+  runs a one-time video catch-up: it rates, video only, every hour between 29
+  days ago and its trailing window that holds never-rated video jobs (an
+  install that ran phoebe-videos before video was rated), then sets
+  `rater_state.video_catchup_completed_at`. No operator step is needed.
+- Every routine run, once the one-time catch-ups are done, also checks the hours
   between 29 days ago and its own trailing window. If an identity has completed,
   rateable video jobs there with no video rollup and no unresolved park (the
   rater was down longer than its trailing window), the run logs them at ERROR

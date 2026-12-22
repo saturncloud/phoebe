@@ -26,6 +26,13 @@ import (
 // in version order, the way cmd/migrate does.
 func applyMigrations(t *testing.T, dsn, sch string) {
 	t.Helper()
+	applyMigrationsBefore(t, dsn, sch, "")
+}
+
+// applyMigrationsBefore is applyMigrations stopping before the migration file
+// named stop ("" applies them all), for an install still on an older schema.
+func applyMigrationsBefore(t *testing.T, dsn, sch, stop string) {
+	t.Helper()
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +59,9 @@ func applyMigrations(t *testing.T, dsn, sch string) {
 	}
 	sort.Strings(names)
 	for _, n := range names {
+		if stop != "" && n >= stop {
+			break
+		}
 		b, _ := migrations.FS.ReadFile(n)
 		mustExec(string(b))
 	}

@@ -45,6 +45,14 @@ type Store interface {
 	// rateable video jobs of an identity with no video rollup and no
 	// unresolved park (never rated).
 	UnratedVideoHours(ctx context.Context, start, end time.Time) (int64, error)
+	// ListUnratedVideoHours lists those hours, oldest first.
+	ListUnratedVideoHours(ctx context.Context, start, end time.Time) ([]time.Time, error)
+	// RateVideoHour rolls one hour of video_billing_event into
+	// rated_video_usage, video only, in its own transaction. The hour must be
+	// inside the video reach (VideoFloor).
+	RateVideoHour(ctx context.Context, hour time.Time) (VideoAggregateResult, error)
+	// CompleteVideoCatchUp marks the one-time video catch-up done.
+	CompleteVideoCatchUp(ctx context.Context) error
 	Ping(ctx context.Context) error
 	Close() error
 }
@@ -628,12 +636,12 @@ func (s *PostgresStore) AggregateWindow(ctx context.Context, start, end time.Tim
 	return res, nil
 }
 
-// unratedVideoHoursSQL counts the hours in [$1, $2) where some gate identity
-// has completed, rateable video jobs (attributable, valid: what
+// unratedVideoJobsSQL is the FROM and WHERE of the hours in [$1, $2) (column
+// j.h) where some gate identity has completed, rateable video jobs (attributable, valid: what
 // aggregateVideoWindowSQL would roll up, owner conflicts excluded since they
 // park) but neither a video rollup nor an unresolved park: usage the rater
 // never rated. Per identity, so one rated identity does not hide another.
-const unratedVideoHoursSQL = `(SELECT COUNT(DISTINCT j.h) FROM (
+const unratedVideoJobsSQL = `FROM (
 			   SELECT date_trunc('hour', e.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS h,
 			          e.auth_id, e.resource_id, e.model_id, e.serving_mode,
 			          CASE WHEN COALESCE(e.user_id, '') <> '' THEN 'user'
@@ -656,7 +664,49 @@ const unratedVideoHoursSQL = `(SELECT COUNT(DISTINCT j.h) FROM (
 			                     WHERE p.window_start = j.h AND p.resolved_at IS NULL
 			                       AND p.auth_id = j.auth_id AND p.owner_type = j.owner_type
 			                       AND p.owner_id = j.owner_id AND p.resource_id = j.resource_id
-			                       AND p.model_id = j.model_id AND p.serving_mode = j.serving_mode))`
+			                       AND p.model_id = j.model_id AND p.serving_mode = j.serving_mode)`
+
+// unratedVideoHoursSQL counts the hours unratedVideoJobsSQL finds.
+const unratedVideoHoursSQL = `(SELECT COUNT(DISTINCT j.h) ` + unratedVideoJobsSQL + `)`
+
+// ListUnratedVideoHours implements Store.
+func (s *PostgresStore) ListUnratedVideoHours(ctx context.Context, start, end time.Time) ([]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT j.h `+unratedVideoJobsSQL+` ORDER BY 1`, start.UTC(), end.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("rating: list never-rated video hours: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []time.Time
+	for rows.Next() {
+		var h time.Time
+		if err := rows.Scan(&h); err != nil {
+			return nil, fmt.Errorf("rating: scan never-rated video hour: %w", err)
+		}
+		out = append(out, h.UTC())
+	}
+	return out, rows.Err()
+}
+
+// RateVideoHour implements Store.
+func (s *PostgresStore) RateVideoHour(ctx context.Context, hour time.Time) (VideoAggregateResult, error) {
+	hour = hour.UTC()
+	if hour.Before(VideoFloor(s.now())) {
+		return VideoAggregateResult{}, fmt.Errorf("rating: video hour %s is older than the video reach (%s); it is never re-rated", hour.Format(time.RFC3339), VideoRateReach)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return VideoAggregateResult{}, fmt.Errorf("rating: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	r, err := aggregateVideoWindow(ctx, tx, hour, hour.Add(time.Hour))
+	if err != nil {
+		return VideoAggregateResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return VideoAggregateResult{}, fmt.Errorf("rating: commit: %w", err)
+	}
+	return r, nil
+}
 
 // UnratedVideoHours implements Store.
 func (s *PostgresStore) UnratedVideoHours(ctx context.Context, start, end time.Time) (int64, error) {
