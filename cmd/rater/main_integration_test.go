@@ -26,6 +26,13 @@ import (
 // in version order, the way cmd/migrate does.
 func applyMigrations(t *testing.T, dsn, sch string) {
 	t.Helper()
+	applyMigrationsBefore(t, dsn, sch, "")
+}
+
+// applyMigrationsBefore is applyMigrations stopping before the migration file
+// named stop ("" applies them all), for an install still on an older schema.
+func applyMigrationsBefore(t *testing.T, dsn, sch, stop string) {
+	t.Helper()
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +59,9 @@ func applyMigrations(t *testing.T, dsn, sch string) {
 	}
 	sort.Strings(names)
 	for _, n := range names {
+		if stop != "" && n >= stop {
+			break
+		}
 		b, _ := migrations.FS.ReadFile(n)
 		mustExec(string(b))
 	}
@@ -287,7 +297,8 @@ func TestRater_ParkedRowOlderThanThePruneHorizonIsListedAsPrunedAndNeverReaggreg
 // every routine run exited 4 and nothing could clear it. -settle-parked
 // records the hand settlement (Hugo, 2026-10-27): the row is kept with who and
 // why, routine runs exit 0 with no PARKED line, -list-parked shows it under the
-// settled rows and exits 0, and no window may re-aggregate its hour.
+// settled rows and exits 0, and no window may re-aggregate its hour. A video
+// row settles the same way.
 func TestRater_SettleParkedStopsExit4KeepsTheRowAndRefusesItsHour(t *testing.T) {
 	base := os.Getenv("PHOEBE_TEST_DATABASE_URL")
 	if base == "" {
@@ -323,6 +334,12 @@ func TestRater_SettleParkedStopsExit4KeepsTheRowAndRefusesItsHour(t *testing.T) 
 	if code := runWith(explicit, logging.New(logging.ERROR)); code != exitParked {
 		t.Fatalf("parking run: exit %d, want exitParked", code)
 	}
+	// A parked video row of the same age (video is parked by the same rater).
+	if _, err := db.Exec(`INSERT INTO parked_video_usage (window_start, auth_id, owner_type, owner_id, resource_id,
+		model_id, serving_mode, reason, event_count, output_seconds, output_frames, request_count, gpu_seconds)
+		VALUES ($1,'va','','','vres','wan','dedicated','owner_conflict',1,5,120,1,30)`, old); err != nil {
+		t.Fatal(err)
+	}
 	if code := runWith([]string{"-f", path}, logging.New(logging.ERROR)); code != exitParked {
 		t.Fatalf("routine run before settling: exit %d, want exitParked", code)
 	}
@@ -345,9 +362,13 @@ func TestRater_SettleParkedStopsExit4KeepsTheRowAndRefusesItsHour(t *testing.T) 
 		"-serving-mode", "dedicated", "-parked-reason", "missing_org"); code != exitFatal {
 		t.Fatalf("settling the same row twice: exit %d, want exitFatal", code)
 	}
+	if code := settle("-kind", "video", "-auth-id", "va", "-owner", "-", "-resource-id", "vres", "-model-id", "wan",
+		"-serving-mode", "dedicated", "-parked-reason", "owner_conflict"); code != exitOK {
+		t.Fatalf("settle video row: exit %d, want 0", code)
+	}
 
 	// The rows are kept, resolved, with who and why.
-	for _, table := range []string{"parked_usage"} {
+	for _, table := range []string{"parked_usage", "parked_video_usage"} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE resolved_at IS NOT NULL
 			AND settled_at IS NOT NULL AND settled_by = 'ops@example'
@@ -367,7 +388,7 @@ func TestRater_SettleParkedStopsExit4KeepsTheRowAndRefusesItsHour(t *testing.T) 
 		t.Fatalf("settled rows still logged at ERROR:\n%s", errLog.String())
 	}
 
-	// -list-parked: no unresolved rows, the settled row listed, exit 0.
+	// -list-parked: no unresolved rows, both settled rows listed, exit 0.
 	r, w, _ := os.Pipe()
 	stdout := os.Stdout
 	os.Stdout = w
@@ -377,7 +398,7 @@ func TestRater_SettleParkedStopsExit4KeepsTheRowAndRefusesItsHour(t *testing.T) 
 	var out bytes.Buffer
 	_, _ = out.ReadFrom(r)
 	if code != exitOK || !strings.Contains(out.String(), "0 parked identity-hour(s)") ||
-		!strings.Contains(out.String(), "1 parked identity-hour(s) settled by hand") ||
+		!strings.Contains(out.String(), "2 parked identity-hour(s) settled by hand") ||
 		!strings.Contains(out.String(), "ops@example") {
 		t.Fatalf("-list-parked exit %d output:\n%s", code, out.String())
 	}

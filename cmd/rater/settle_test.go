@@ -40,7 +40,7 @@ func errLogger() (*logging.Logger, *bytes.Buffer) {
 var settleNow = time.Date(2026, 11, 23, 10, 30, 0, 0, time.UTC)
 
 func uk2Row(hour time.Time) rating.Parked {
-	return rating.Parked{WindowStart: hour, AuthID: "a", OwnerType: "user", OwnerID: "u",
+	return rating.Parked{Kind: rating.KindToken, WindowStart: hour, AuthID: "a", OwnerType: "user", OwnerID: "u",
 		ResourceID: "r", ModelID: "qwen25-7b-profile", ServingMode: "dedicated", Reason: "missing_org",
 		EventCount: 3, RawEvents: 3}
 }
@@ -144,19 +144,19 @@ func TestSettleFlags_RequireEveryIdentityFieldWhoAndWhy(t *testing.T) {
 
 // OWNER "-" in -list-parked is the empty owner (an owner_conflict row).
 func TestSettleFlags_OwnerDashIsTheEmptyOwner(t *testing.T) {
-	k, err := parseSettle(t, "-settle-parked", "-hour", "2026-09-14T04:00:00Z", "-auth-id", "a",
+	k, err := parseSettle(t, "-settle-parked", "-hour", "2026-09-14T04:00:00Z", "-kind", "video", "-auth-id", "a",
 		"-owner", "-", "-resource-id", "r", "-model-id", "m", "-serving-mode", "dedicated",
 		"-parked-reason", "owner_conflict", "-settled-by", "ops", "-settle-reason", "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if k.OwnerType != "" || k.OwnerID != "" {
+	if k.OwnerType != "" || k.OwnerID != "" || k.Kind != rating.KindVideo {
 		t.Fatalf("key %+v", k)
 	}
 	k, err = parseSettle(t, "-settle-parked", "-hour", "2026-09-14T04:00:00Z", "-auth-id", "a",
 		"-owner", "group/tf-1", "-resource-id", "r", "-model-id", "m", "-serving-mode", "dedicated",
 		"-parked-reason", "missing_org", "-settled-by", "ops", "-settle-reason", "x")
-	if err != nil || k.OwnerType != "group" || k.OwnerID != "tf-1" {
+	if err != nil || k.OwnerType != "group" || k.OwnerID != "tf-1" || k.Kind != rating.KindToken {
 		t.Fatalf("key %+v err %v", k, err)
 	}
 }

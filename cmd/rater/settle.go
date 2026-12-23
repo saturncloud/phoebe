@@ -19,7 +19,7 @@ import (
 // SETTLING PARKED USAGE BY HAND (Hugo, 2026-10-27: parked usage follows the
 // 30-day pruning rule unchanged and is settled by hand).
 //
-//	phoebe-rater -settle-parked -hour 2026-09-14T04:00:00Z \
+//	phoebe-rater -settle-parked -hour 2026-09-14T04:00:00Z -kind token \
 //	    -auth-id A -owner user/U -resource-id R -model-id M -serving-mode dedicated \
 //	    -parked-reason missing_org -settled-by alice -settle-reason "no payer; written off"
 //
@@ -40,15 +40,16 @@ import (
 
 // settleOptions are the -settle-parked flags.
 type settleOptions struct {
-	on                                       *bool
-	hour, authID, owner, resourceID, modelID *string
-	servingMode, parkedReason, by, reason    *string
+	on                                             *bool
+	hour, kind, authID, owner, resourceID, modelID *string
+	servingMode, parkedReason, by, reason          *string
 }
 
 func settleFlags(fs *flag.FlagSet) settleOptions {
 	return settleOptions{
 		on:           fs.Bool("settle-parked", false, "Record that one unresolved parked row was settled by hand (needs -hour, -auth-id, -owner, -resource-id, -model-id, -serving-mode, -parked-reason, -settled-by, -settle-reason); no aggregation"),
 		hour:         fs.String("hour", "", "-settle-parked: the row's HOUR, RFC3339, as -list-parked prints it"),
+		kind:         fs.String("kind", rating.KindToken, "-settle-parked: the row's KIND, token or video"),
 		authID:       fs.String("auth-id", "", "-settle-parked: the row's AUTH_ID"),
 		owner:        fs.String("owner", "", "-settle-parked: the row's OWNER as printed (user/<id>, group/<id>, or - for none)"),
 		resourceID:   fs.String("resource-id", "", "-settle-parked: the row's RESOURCE_ID"),
@@ -76,6 +77,9 @@ func (o settleOptions) key() (rating.ParkedKey, error) {
 		sort.Strings(missing)
 		return rating.ParkedKey{}, fmt.Errorf("missing %s", strings.Join(missing, ", "))
 	}
+	if *o.kind != rating.KindToken && *o.kind != rating.KindVideo {
+		return rating.ParkedKey{}, fmt.Errorf("-kind %q: want %s or %s", *o.kind, rating.KindToken, rating.KindVideo)
+	}
 	h, err := time.Parse(time.RFC3339, *o.hour)
 	if err != nil {
 		return rating.ParkedKey{}, fmt.Errorf("-hour %q: %v", *o.hour, err)
@@ -92,7 +96,7 @@ func (o settleOptions) key() (rating.ParkedKey, error) {
 		}
 		ownerType, ownerID = t, id
 	}
-	return rating.ParkedKey{WindowStart: h, AuthID: *o.authID, OwnerType: ownerType, OwnerID: ownerID,
+	return rating.ParkedKey{Kind: *o.kind, WindowStart: h, AuthID: *o.authID, OwnerType: ownerType, OwnerID: ownerID,
 		ResourceID: *o.resourceID, ModelID: *o.modelID, ServingMode: *o.servingMode, Reason: *o.parkedReason}, nil
 }
 
@@ -168,11 +172,11 @@ func printSettled(w io.Writer, settled []rating.Parked) {
 	}
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SETTLED_HOUR\tREASON\tAUTH_ID\tOWNER\tRESOURCE_ID\tMODEL_ID\tMODE\tEVENTS\tPROMPT\tCACHED\tCOMPLETION\tSETTLED_AT\tSETTLED_BY\tSETTLE_REASON")
+	fmt.Fprintln(tw, "SETTLED_HOUR\tKIND\tREASON\tAUTH_ID\tOWNER\tRESOURCE_ID\tMODEL_ID\tMODE\tEVENTS\tUSAGE\tSETTLED_AT\tSETTLED_BY\tSETTLE_REASON")
 	for _, p := range settled {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n",
-			p.WindowStart.Format(time.RFC3339), p.Reason, p.AuthID, ownerLabel(p.OwnerType, p.OwnerID),
-			p.ResourceID, p.ModelID, p.ServingMode, p.EventCount, p.PromptTokens, p.CachedTokens, p.CompletionTokens,
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			p.WindowStart.Format(time.RFC3339), p.Kind, p.Reason, p.AuthID, ownerLabel(p.OwnerType, p.OwnerID),
+			p.ResourceID, p.ModelID, p.ServingMode, p.EventCount, p.UsageLabel(),
 			p.SettledAt.UTC().Format(time.RFC3339), p.SettledBy, p.SettleReason)
 	}
 	_ = tw.Flush()

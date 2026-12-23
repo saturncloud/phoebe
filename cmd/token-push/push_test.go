@@ -88,6 +88,16 @@ type fakeStore struct {
 	sentBefore    map[time.Time]bool // hours with a pushed_hour row from an earlier run
 	autoFloor     *time.Time
 	partial       map[time.Time]string // partial_hour: hour -> payload sha
+	// Video usage: hasVideo is VideoUsageState's first answer; everPushedVideo
+	// is derived from pushed (a video row) unless forced.
+	hasVideo        bool
+	everPushedVideo bool
+	// staleTombstone: a live rollup's id has a tombstone somewhere.
+	staleTombstone bool
+	// tombstones are the video usage_ids the rater removed, per hour.
+	tombstones   map[time.Time][]string
+	videoRollups map[time.Time][]videoRollupRow
+	videoParked  map[time.Time][]identity
 }
 
 // fakeRefused is one refused_hour row.
@@ -102,7 +112,67 @@ type fakeRefused struct {
 func newFake() *fakeStore {
 	return &fakeStore{rollups: map[time.Time][]rollupRow{}, parked: map[time.Time][]identity{},
 		pushed: map[time.Time][]pushedRow{}, accepted: map[time.Time]int{}, sentBefore: map[time.Time]bool{},
-		refused: map[time.Time]*fakeRefused{}, partial: map[time.Time]string{}}
+		refused: map[time.Time]*fakeRefused{}, partial: map[time.Time]string{},
+		videoRollups: map[time.Time][]videoRollupRow{}, videoParked: map[time.Time][]identity{}}
+}
+func (f *fakeStore) VideoUsageState(context.Context) (bool, bool, bool, bool, error) {
+	ever, untombstoned := f.everPushedVideo, f.everPushedVideo
+	for h, rows := range f.pushed {
+		for _, r := range rows {
+			if r.kind() != meteredusage.KindVideo {
+				continue
+			}
+			ever = true
+			gone := false
+			for _, id := range f.tombstones[h] {
+				gone = gone || id == r.UsageID
+			}
+			untombstoned = untombstoned || !gone
+		}
+	}
+	return f.hasVideo, ever, untombstoned, f.staleTombstone, nil
+}
+
+func (f *fakeStore) EverPushedToken(context.Context) (bool, error) {
+	for _, rows := range f.pushed {
+		for _, r := range rows {
+			if r.kind() == meteredusage.KindToken {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// VideoHour returns the hour's rows stamped as the rater stamps them
+// (usage_id from the row's own fields) unless a row carries its own UsageID,
+// and the hour's tombstones.
+func (f *fakeStore) VideoHour(_ context.Context, h time.Time) ([]videoRollupRow, map[string]bool, []identity, error) {
+	out := make([]videoRollupRow, len(f.videoRollups[h]))
+	for i, r := range f.videoRollups[h] {
+		switch r.UsageID {
+		case "":
+			r.UsageID = stampedVideoID(h, r)
+		case unstampedVideoID:
+			r.UsageID = "" // what the query reads for a NULL usage_id
+		}
+		out[i] = r
+	}
+	tomb := map[string]bool{}
+	for _, id := range f.tombstones[h] {
+		tomb[id] = true
+	}
+	return out, tomb, f.videoParked[h], nil
+}
+
+// unstampedVideoID marks a fake rollup the rater never stamped.
+const unstampedVideoID = "unstamped"
+
+// stampedVideoID is the usage_id the rater stores for a rollup.
+func stampedVideoID(h time.Time, r videoRollupRow) string {
+	return meteredusage.VideoUsageID(meteredusage.FormatWindowStart(h), r.OrgID, r.OwnerType, r.OwnerID, r.ResourceID,
+		meteredusage.VideoAttributes{AuthID: r.AuthID, ModelID: r.ModelID, ServingMode: r.ServingMode,
+			BaseModel: r.BaseModel, Task: r.Task, Resolution: r.Resolution, Region: r.Region})
 }
 
 // eligible mirrors the SQL: never accepted and not parked.
@@ -230,8 +300,18 @@ func (f *fakeStore) RecordPartial(_ context.Context, h time.Time, _ string, sha 
 	return newly, nil
 }
 
-func (f *fakeStore) RecordAccepted(_ context.Context, h time.Time, rows []pushedRow, setAutoFloor bool) error {
-	f.pushed[h] = append([]pushedRow(nil), rows...)
+func (f *fakeStore) RecordAccepted(_ context.Context, h time.Time, kinds []string, rows []pushedRow, setAutoFloor bool) error {
+	listed := map[string]bool{}
+	for _, k := range kinds {
+		listed[k] = true
+	}
+	var kept []pushedRow
+	for _, r := range f.pushed[h] {
+		if !listed[r.kind()] {
+			kept = append(kept, r)
+		}
+	}
+	f.pushed[h] = append(kept, rows...)
 	f.accepted[h]++
 	delete(f.refused, h)
 	delete(f.partial, h)
@@ -279,7 +359,7 @@ func (m *partialManager) client(t *testing.T) *meteredusage.Client {
 		m.mu.Unlock()
 		var req meteredusage.Request
 		_ = json.Unmarshal(body, &req)
-		resp := meteredusage.Response{Accepted: int64(len(req.Records)), WindowStart: req.WindowStart, Kinds: req.Kinds}
+		resp := meteredusage.Response{Accepted: int64(req.RecordCount()), WindowStart: req.WindowStart, Kinds: req.Kinds}
 		if n <= m.partial && len(req.Records) > 0 {
 			resp.Accepted--
 			resp.Rejected = []meteredusage.RejectedRecord{{Index: 0, UsageID: req.Records[0].UsageID,
@@ -351,7 +431,7 @@ func (m *recordingManager) server(t *testing.T) *httptest.Server {
 		}
 		var req meteredusage.Request
 		_ = json.Unmarshal(body, &req)
-		_ = json.NewEncoder(w).Encode(meteredusage.Response{Accepted: int64(len(req.Records)), WindowStart: req.WindowStart, Kinds: req.Kinds})
+		_ = json.NewEncoder(w).Encode(meteredusage.Response{Accepted: int64(req.RecordCount()), WindowStart: req.WindowStart, Kinds: req.Kinds})
 	}))
 	t.Cleanup(srv.Close)
 	return srv
@@ -379,7 +459,7 @@ func fixtureStore() *fakeStore {
 }
 
 func TestBuildHour_MapsEachRollupToATokenRecord(t *testing.T) {
-	plan, err := newPusher(fixtureStore(), nil).buildHour(context.Background(), win)
+	plan, err := newPusher(fixtureStore(), nil).buildHour(context.Background(), win, false)
 	if err != nil || plan.heldBack != 0 {
 		t.Fatalf("buildHour: heldBack=%d err=%v", plan.heldBack, err)
 	}
@@ -419,7 +499,7 @@ func TestBuildHour_MapsEachRollupToATokenRecord(t *testing.T) {
 // manager's ingest can be tested against exactly what phoebe sends.
 // Regenerate with: go test ./cmd/token-push -run TestGoldenRequest -update
 func TestGoldenRequest_FullHourBody(t *testing.T) {
-	plan, err := newPusher(fixtureStore(), nil).buildHour(context.Background(), win)
+	plan, err := newPusher(fixtureStore(), nil).buildHour(context.Background(), win, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,7 +533,7 @@ func TestGoldenRequest_FullHourBody(t *testing.T) {
 }
 
 func TestBuildHour_EmptyHourIsAnEmptyRecordList(t *testing.T) {
-	plan, err := newPusher(newFake(), nil).buildHour(context.Background(), win)
+	plan, err := newPusher(newFake(), nil).buildHour(context.Background(), win, false)
 	if err != nil {
 		t.Fatal(err)
 	}

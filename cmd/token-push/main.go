@@ -1,8 +1,11 @@
 // Command token-push is phoebe's install-side hourly usage PUSH job. For each
 // hour in its window it reads the aggregator's rated_usage rollups and sends the
-// complete set of that hour's token records to the manager's
-// POST /customer/metered-usage with kinds ["token"] (billing-design.md section
-// 3; wire details in internal/meteredusage). The manager prices and settles;
+// complete set of that hour's token records, and its video generation records
+// (rated_video_usage), to the manager's POST /customer/metered-usage with kinds
+// ["token", "video"] (billing-design.md section 3; video-models-design.md
+// section 7.3; wire details in internal/meteredusage). An hour lists "video"
+// only if it has video of its own or this install sent video for it before,
+// so an install with no video sends kinds ["token"]. The manager prices and settles;
 // phoebe sends quantities and the facts a price depends on, never money.
 //
 // It replaces the old POST /customer/token-usage push outright (section 3: no
@@ -11,7 +14,7 @@
 // The contract points it honors:
 //
 //   - ONE REQUEST PER HOUR, A SNAPSHOT. The manager deletes, by absence, any
-//     token record it holds for this install and hour that the request omits.
+//     record of a listed kind it holds for this install and hour that the request omits.
 //     So a re-sent hour replaces the previous one, and an hour with no usage
 //     is sent as records: [] only if this install sent that hour before
 //     (pushed_hour or pushed_usage has it). An empty hour this install never
@@ -126,10 +129,14 @@
 //	   5xx/429/network failure that outlasted the retries, a manager that could
 //	   not be reached for 3 hours in a row (the run stops there), a
 //	   200 that disagreed with the request, rated_usage empty after usage was
-//	   already sent (a wiped table), or a window range wider than the backfill
-//	   cap
+//	   already sent (a wiped table), no video usage recorded after video was
+//	   already sent (wiped video tables), a sent video record with no rollup,
+//	   no tombstone and no park (lost; its id is held), a live video rollup
+//	   whose usage_id still has a tombstone, or a window range wider than the
+//	   backfill cap
 //	2  token-push HELD BACK a rollup it could not turn into a valid record (no
-//	   org, or a wire rule; the rest of its hour was sent), or parked an hour
+//	   org, or a wire rule, or a video rollup whose stored usage_id is not the
+//	   id of its fields; the rest of its hour was sent), or parked an hour
 //	   whose request breaks a request-level wire rule. Parked usage is the
 //	   rater's signal (its exit 4), not this one
 //	3  the manager REJECTED some hour with a final status: a 400 validation

@@ -207,8 +207,8 @@ func (c *Client) once(ctx context.Context, url string, body []byte) (Response, e
 // about the wire, which no retry fixes.
 func checkResponse(req Request, resp Response) error {
 	// Every record sent is either stored or listed as rejected.
-	if resp.Accepted+int64(len(resp.Rejected)) != int64(len(req.Records)) {
-		return &malformedResponseError{msg: fmt.Sprintf("manager accepted %d and rejected %d records for %s, sent %d", resp.Accepted, len(resp.Rejected), req.WindowStart, len(req.Records))}
+	if resp.Accepted+int64(len(resp.Rejected)) != int64(req.RecordCount()) {
+		return &malformedResponseError{msg: fmt.Sprintf("manager accepted %d and rejected %d records for %s, sent %d", resp.Accepted, len(resp.Rejected), req.WindowStart, req.RecordCount())}
 	}
 	if resp.WindowStart != "" {
 		got, err := time.Parse(time.RFC3339, resp.WindowStart)

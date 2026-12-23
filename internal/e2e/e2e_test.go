@@ -168,6 +168,14 @@ func newHarness(t *testing.T, schema string) *harness {
 	mustExec(t, db, readMigration(t, "0012_parked_and_pushed_usage.up.sql"))
 	// 0016: the settled_* columns on parked_usage, which the rater reads.
 	mustExec(t, db, readMigration(t, "0016_parked_usage_settled.up.sql"))
+	// 0017: video_billing_event, which the rater's video rollup reads; 0018:
+	// rated_video_usage and parked_video_usage, which it writes.
+	// 0015: rater_state, which a routine rater run reads to know whether the
+	// one-time catch-ups are done before checking for never-rated video, and
+	// which 0018 extends.
+	mustExec(t, db, readMigration(t, "0015_rater_state.up.sql"))
+	mustExec(t, db, readMigration(t, "0017_video_jobs.up.sql"))
+	mustExec(t, db, readMigration(t, "0018_rated_video_usage.up.sql"))
 
 	mr, err := miniredis.Run()
 	if err != nil {

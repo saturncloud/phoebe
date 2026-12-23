@@ -71,9 +71,30 @@ type hourPlan struct {
 	// sent is what the manager will hold for the hour once it accepts req: the
 	// records plus the held ids.
 	sent []pushedRow
+	// staleTombstones counts live video rollups whose id has a tombstone.
+	// The rater clears a live id's tombstone in the transaction that makes it
+	// live, so in one snapshot this means a write outside the rater (a
+	// restore that did not delete the tombstone). The record is sent; the
+	// tombstone would release it if it were lost again, so the run exits 1.
+	staleTombstones int
+	// videoTombstones is the hour's tombstones, from the same snapshot as
+	// its video rollups (VideoHour).
+	videoTombstones map[string]bool
 	// heldBack counts rollups token-push itself could not turn into a record
 	// (no org, or a wire rule). Parked identities are the rater's to report.
 	heldBack int
+	// videoVanished: a video record this install sent for the hour has no
+	// rollup, no tombstone (video_reconcile_deletion) and no park. Its id is
+	// held so the manager keeps it, and the run exits 1.
+	videoVanished bool
+}
+
+// heldKey is a held-back or parked identity of one kind. Holding is per kind:
+// a parked video identity holds only video records, never a token record of
+// the same (auth, owner, resource, model, serving mode), and the reverse.
+type heldKey struct {
+	kind string
+	identity
 }
 
 // buildHour turns one hour's rollups into the hour's request.
@@ -83,7 +104,19 @@ type hourPlan struct {
 // goes for identities the rater has parked. For each held-back or parked
 // identity, the usage_ids the manager already holds for it (pushed_usage) go
 // into `held`, so delete-by-absence cannot remove usage the manager accepted.
-func (p *pusher) buildHour(ctx context.Context, hour time.Time) (hourPlan, error) {
+//
+// withVideo (the install records video, or sent video before) lets the hour
+// list kind "video" and send its video records. The hour lists
+// "video" only if it has video of its own (a rated or parked video row) or
+// this install sent the manager video records for it before (pushed_usage):
+// the manager deletes by absence per listed kind, so listing video with an
+// empty set for an hour this install never sent video for would delete video
+// records that did not come from this database, the per-kind form of the
+// empty-hour rule below. An hour whose sent video rollups vanished still
+// lists it: a record the rater recorded removing (a tombstone) is deleted, any
+// other is held with exit 1 (see VANISHED VIDEO). Token is always listed, as
+// before video.
+func (p *pusher) buildHour(ctx context.Context, hour time.Time, withVideo bool) (hourPlan, error) {
 	ws := meteredusage.FormatWindowStart(hour)
 	plan := hourPlan{req: meteredusage.Request{
 		WindowStart: ws,
@@ -97,7 +130,7 @@ func (p *pusher) buildHour(ctx context.Context, hour time.Time) (hourPlan, error
 	if err != nil {
 		return plan, err
 	}
-	holdIdentity := map[identity]bool{}
+	holdIdentity := map[heldKey]bool{}
 	live := map[string]bool{}
 	for _, r := range rollups {
 		rec := meteredusage.Record{
@@ -117,12 +150,12 @@ func (p *pusher) buildHour(ctx context.Context, hour time.Time) (hourPlan, error
 			// before the rater parked missing orgs.
 			p.log.Error.Printf("token-push: HOLDING BACK rated_usage %s (hour %s, auth_id=%s, resource_id=%s, model_id=%s): %v. Only this identity is held back; the rest of the hour is sent",
 				r.ID, ws, r.AuthID, r.ResourceID, r.ModelID, err)
-			holdIdentity[r.identity] = true
+			holdIdentity[heldKey{meteredusage.KindToken, r.identity}] = true
 			plan.heldBack++
 			continue
 		}
 		plan.req.Records = append(plan.req.Records, rec)
-		plan.sent = append(plan.sent, pushedRow{UsageID: rec.UsageID, identity: r.identity})
+		plan.sent = append(plan.sent, pushedRow{UsageID: rec.UsageID, Kind: meteredusage.KindToken, identity: r.identity})
 		live[rec.UsageID] = true
 	}
 
@@ -131,21 +164,131 @@ func (p *pusher) buildHour(ctx context.Context, hour time.Time) (hourPlan, error
 		return plan, err
 	}
 	for _, id := range parked {
-		holdIdentity[id] = true
+		holdIdentity[heldKey{meteredusage.KindToken, id}] = true
 	}
-	if len(holdIdentity) > 0 {
+
+	var ownVideo map[identity]bool
+	heldID := map[string]bool{}
+	if withVideo {
+		if ownVideo, err = p.addVideo(ctx, hour, &plan, holdIdentity, live); err != nil {
+			return plan, err
+		}
+	}
+	listVideo := len(ownVideo) > 0
+	if len(holdIdentity) > 0 || withVideo {
 		pushed, err := p.store.Pushed(ctx, hour)
 		if err != nil {
 			return plan, err
 		}
+		if withVideo {
+			// VANISHED VIDEO. A video record this install sent for the hour
+			// that has no rollup now may be deleted by absence ONLY if the
+			// rater recorded removing it (a tombstone in
+			// video_reconcile_deletion, written in the transaction that
+			// removed it). Absence alone never counts as removal: any other
+			// such id was lost, so it is held (the manager keeps the record)
+			// and the run exits 1. A parked identity's ids are held by the
+			// park whatever their tombstone says.
+			tombstones := plan.videoTombstones
+			vanished := 0
+			for _, pr := range pushed {
+				if pr.kind() != meteredusage.KindVideo {
+					continue
+				}
+				listVideo = true // sent before: the request must say what is left
+				if !live[pr.UsageID] && !tombstones[pr.UsageID] && !heldID[pr.UsageID] &&
+					!holdIdentity[heldKey{meteredusage.KindVideo, pr.identity}] {
+					heldID[pr.UsageID] = true
+					vanished++
+				}
+			}
+			if vanished > 0 {
+				plan.videoVanished = true
+				p.log.Error.Printf("token-push: %s: %d video record(s) this install sent have no rollup and no tombstone (the rater did not remove them); their ids are held so the manager keeps them. Restore rated_video_usage, or see docs/billing-reconciliation.md (\"Tombstones and vanished video\")",
+					ws, vanished)
+			}
+		}
 		for _, pr := range pushed {
-			if holdIdentity[pr.identity] && !live[pr.UsageID] {
+			// A video id is held only while video is listed: in a token-only
+			// request the manager keeps video records anyway.
+			if pr.kind() == meteredusage.KindVideo && !listVideo {
+				continue
+			}
+			if (holdIdentity[heldKey{pr.kind(), pr.identity}] || heldID[pr.UsageID]) && !live[pr.UsageID] {
+				pr.held = true
 				plan.req.Held = append(plan.req.Held, pr.UsageID)
 				plan.sent = append(plan.sent, pr)
 			}
 		}
 	}
+	if listVideo {
+		plan.req.Kinds = append(plan.req.Kinds, meteredusage.KindVideo)
+	}
 	return plan, nil
+}
+
+// addVideo adds the hour's video records to plan, with the same per-identity
+// holding as tokens. It returns the identities with video of their own in the
+// hour: a video rollup (sent or held back) or a parked video identity.
+func (p *pusher) addVideo(ctx context.Context, hour time.Time, plan *hourPlan, hold map[heldKey]bool, live map[string]bool) (map[identity]bool, error) {
+	ws := plan.req.WindowStart
+	rollups, tombstones, parked, err := p.store.VideoHour(ctx, hour)
+	if err != nil {
+		return nil, err
+	}
+	plan.videoTombstones = tombstones
+	own := make(map[identity]bool, len(rollups))
+	plan.req.VideoRecords = make([]meteredusage.VideoRecord, 0, len(rollups))
+	for _, r := range rollups {
+		own[r.identity] = true
+		rec := meteredusage.VideoRecord{
+			Kind: meteredusage.KindVideo, OrgID: r.OrgID, OwnerType: r.OwnerType, OwnerID: r.OwnerID,
+			ResourceID: r.ResourceID,
+			Attributes: meteredusage.VideoAttributes{
+				AuthID: r.AuthID, ModelID: r.ModelID, ServingMode: r.ServingMode, BaseModel: r.BaseModel,
+				Task: r.Task, Resolution: r.Resolution, Region: r.Region,
+			},
+			Quantities: meteredusage.VideoQuantities{
+				OutputSeconds: meteredusage.CanonicalDecimal(r.OutputSeconds), OutputFrames: r.OutputFrames,
+				RequestCount: r.Requests, GPUSeconds: meteredusage.CanonicalDecimal(r.GPUSeconds),
+			},
+		}
+		rec.UsageID = meteredusage.VideoUsageID(ws, rec.OrgID, rec.OwnerType, rec.OwnerID, rec.ResourceID, rec.Attributes)
+		err := meteredusage.ValidateVideoRecord(ws, rec)
+		if err == nil && r.UsageID != rec.UsageID {
+			// The rater stamps each rollup's usage_id when it writes the row,
+			// and tombstones the old id when the id changes. A row whose
+			// fields no longer give its stamped id was edited outside the
+			// rater (or rated under another usage_id rule): sending the new id
+			// would leave the old record at the manager with no tombstone, a
+			// double charge. Hold it back until the rater re-rates the hour.
+			err = fmt.Errorf("stored usage_id %q is not the id of its fields (%s); re-rate the hour so the rater stamps it", r.UsageID, rec.UsageID)
+		}
+		if err != nil {
+			p.log.Error.Printf("token-push: HOLDING BACK rated_video_usage %s (hour %s, auth_id=%s, resource_id=%s, model_id=%s): %v. Only this identity's video records are held back; the rest of the hour is sent",
+				r.ID, ws, r.AuthID, r.ResourceID, r.ModelID, err)
+			// Hold the whole identity, tombstones or not: while one of its
+			// rollups cannot be sent, the manager keeps every record of it.
+			// Releasing a regrained predecessor here would leave the grain
+			// with no record at all until a person fixes the rollup.
+			hold[heldKey{meteredusage.KindVideo, r.identity}] = true
+			plan.heldBack++
+			continue
+		}
+		plan.req.VideoRecords = append(plan.req.VideoRecords, rec)
+		if tombstones[rec.UsageID] {
+			plan.staleTombstones++
+			p.log.Error.Printf("token-push: %s: video record %s is live but has a tombstone (likely a restore that skipped the runbook step of deleting it); it is sent, but the tombstone would release it if it were lost again. Delete that row from video_reconcile_deletion (docs/billing-reconciliation.md)",
+				ws, rec.UsageID)
+		}
+		plan.sent = append(plan.sent, pushedRow{UsageID: rec.UsageID, Kind: meteredusage.KindVideo, identity: r.identity})
+		live[rec.UsageID] = true
+	}
+	for _, id := range parked {
+		hold[heldKey{meteredusage.KindVideo, id}] = true
+		own[id] = true
+	}
+	return own, nil
 }
 
 // maxUnsentHoursPerRun bounds how many never-accepted hours one run sends:
@@ -238,14 +381,49 @@ func (p *pusher) pushWindows(ctx context.Context, windows []time.Time, now time.
 		p.log.Error.Printf("token-push: liveness check: %v", err)
 		return exitFatal
 	}
+	// VIDEO IS LISTED ONLY ONCE VIDEO USAGE IS RECORDED OR SENT, and then
+	// only for hours with video or with video sent before (buildHour). Until
+	// then a request lists kinds ["token"], exactly as before video existed,
+	// so a manager without the video kind keeps accepting the install's hours.
+	// Once video was sent, it stays listed even if the video tables are gone:
+	// every sent id without a rollup or a tombstone is then held (buildHour),
+	// so the manager keeps its records and the run exits 1.
+	hasVideo, everPushedVideo, untombstonedVideo, staleTombstone, err := p.store.VideoUsageState(ctx)
+	if err != nil {
+		p.log.Error.Printf("token-push: video liveness check: %v", err)
+		return exitFatal
+	}
+	withVideo := hasVideo || everPushedVideo
+	// Wiped: nothing recorded, yet the manager holds a video record the rater
+	// never removed. (Every rollup legitimately removed leaves tombstones.)
+	videoWiped := !hasVideo && untombstonedVideo
+	if staleTombstone {
+		p.log.Error.Printf("token-push: a live video rollup's usage_id still has a tombstone (likely a restore that skipped the runbook step of deleting it); it would release the record if the rollup were lost again. Delete those rows from video_reconcile_deletion (docs/billing-reconciliation.md)")
+	}
+	if videoWiped {
+		p.log.Error.Printf("token-push: no video usage is recorded although the manager holds video records the rater never removed (pushed_usage video rows with no tombstone); the video tables look wiped. In the hours this run sends, those records are held; the run exits 1. Restore the database")
+	}
 	if !hasRated && everPushed {
 		// Usage was sent before and rated_usage is empty now: rated_usage is never
 		// pruned, so this is a wiped table, whatever parked_usage holds. Sending
-		// would delete the manager's records.
-		p.log.Error.Printf("token-push: rated_usage is EMPTY although usage was sent before (pushed_hour has rows); refusing to push (every hour would be sent as empty and delete the manager's records). Restore the database")
-		return exitFatal
+		// would delete the manager's records. The one exception is an install
+		// that has video usage and never sent a token record: its pushed_hour
+		// rows come from video hours, and there are no token records to lose.
+		videoOnly := false
+		if hasVideo || everPushedVideo {
+			everPushedToken, err := p.store.EverPushedToken(ctx)
+			if err != nil {
+				p.log.Error.Printf("token-push: liveness check: %v", err)
+				return exitFatal
+			}
+			videoOnly = !everPushedToken
+		}
+		if !videoOnly {
+			p.log.Error.Printf("token-push: rated_usage is EMPTY although usage was sent before (pushed_hour has rows); refusing to push (every hour would be sent as empty and delete the manager's records). Restore the database")
+			return exitFatal
+		}
 	}
-	if !hasRated && !hasParked {
+	if !hasRated && !hasParked && !withVideo {
 		// NO USAGE YET (main.go package doc): a fresh install. Nothing to send.
 		p.log.Info.Printf("token-push: no Token Factory usage recorded yet; nothing to send")
 		return exitOK
@@ -308,17 +486,19 @@ func (p *pusher) pushWindows(ctx context.Context, windows []time.Time, now time.
 	hours = uniqueHours(hours, recheck)
 
 	heldBack, rejected, failed, newlyParked := 0, 0, 0, 0
-	unreachable := 0 // consecutive hours the manager could not be reached for
+	videoVanished := 0   // hours whose sent video rollups are gone (exit 1)
+	staleTombstones := 0 // live video records that still have a tombstone (exit 1)
+	unreachable := 0     // consecutive hours the manager could not be reached for
 	var unchanged []time.Time
 send:
 	for i, h := range hours {
-		plan, err := p.buildHour(ctx, h)
+		plan, err := p.buildHour(ctx, h, withVideo)
 		if err != nil {
 			p.log.Error.Printf("token-push: build request for %s: %v", h.Format(time.RFC3339), err)
 			failed++
 			continue
 		}
-		if len(plan.req.Records) == 0 && len(plan.req.Held) == 0 {
+		if len(plan.req.Records) == 0 && len(plan.req.VideoRecords) == 0 && len(plan.req.Held) == 0 {
 			// An empty snapshot deletes, by absence, whatever the manager holds
 			// for the hour. Send one only for an hour this install sent before:
 			// otherwise the manager's records for it did not come from this
@@ -351,6 +531,12 @@ send:
 			continue
 		}
 		heldBack += plan.heldBack
+		// Counted only for an hour that is sent: a parked hour rebuilt by the
+		// recheck rotation and skipped above does not repeat the alarm.
+		if plan.videoVanished {
+			videoVanished++
+		}
+		staleTombstones += plan.staleTombstones
 		if err := meteredusage.Validate(plan.req); err != nil {
 			// Every record passed on its own, so this is a request-level rule
 			// (for instance a duplicate usage_id): a bug. Send nothing for the
@@ -407,7 +593,7 @@ send:
 					plan.req.WindowStart, resp.RejectionSummary())
 			}
 		case err == nil:
-			if err := p.store.RecordAccepted(ctx, h, plan.sent, !explicit); err != nil {
+			if err := p.store.RecordAccepted(ctx, h, plan.req.Kinds, plan.sent, !explicit); err != nil {
 				// The manager has the hour; our bookkeeping keeps a superset
 				// (RecordIntent), which is the safe direction. The next run
 				// re-sends and records it.
@@ -419,8 +605,8 @@ send:
 				delete(parked, h)
 				p.log.Info.Printf("token-push: %s was parked; its payload changed and the manager accepted it", plan.req.WindowStart)
 			}
-			p.log.Info.Printf("token-push: sent %s: %d token records, %d held (manager accepted %d, deleted %d)",
-				plan.req.WindowStart, len(plan.req.Records), len(plan.req.Held), resp.Accepted, resp.Deleted)
+			p.log.Info.Printf("token-push: sent %s (kinds %v): %d token records, %d video records, %d held (manager accepted %d, deleted %d)",
+				plan.req.WindowStart, plan.req.Kinds, len(plan.req.Records), len(plan.req.VideoRecords), len(plan.req.Held), resp.Accepted, resp.Deleted)
 		case errors.As(err, &rej) && refusalParksTheHour(rej):
 			// 400 with the manager's validation body: this payload will never
 			// be accepted. Park the hour so it is not re-sent every run and
@@ -465,7 +651,7 @@ send:
 	}
 
 	switch {
-	case failed > 0:
+	case failed > 0 || videoVanished > 0 || staleTombstones > 0 || staleTombstone || videoWiped:
 		return exitFatal
 	case rejected > 0:
 		return exitRejected
