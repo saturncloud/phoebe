@@ -328,3 +328,60 @@ func TestIntegration_TheEmptyDatabaseGuardsCoverVideo(t *testing.T) {
 		t.Fatalf("video pushed_usage rows %d (err %v), want the one kept", videoRows, err)
 	}
 }
+
+// An install that ran phoebe-videos before video was rated: token-push had
+// already accepted two hours with token usage (the first of them is the
+// automatic re-send floor) when video jobs in those hours, older than the
+// rater's window, were left unrated. After 0018 the rater's one-time video
+// catch-up rates them and unmarks the hours as accepted, so the next scheduled
+// token-push sends each hour again with both kinds and has it accepted, and
+// the run after that sends nothing for them.
+func TestIntegration_VideoTheCatchUpAddsToAnAcceptedHourIsSent(t *testing.T) {
+	db := itDB(t, "phoebe_push_video_catchup_it")
+	now := time.Now().UTC().Truncate(time.Hour)
+	h1, h2 := now.Add(-3*24*time.Hour), now.Add(-3*24*time.Hour+time.Hour)
+	event(t, db, h1.Add(time.Minute), itRes1, itOrg1)
+	event(t, db, h2.Add(time.Minute), itRes1, itOrg1)
+	rate(t, db, h1, h2.Add(time.Hour))
+	m := &recordingManager{}
+	if code := push(t, db, m, h1, h2); code != exitOK {
+		t.Fatalf("token push: exit %d", code)
+	}
+	if f := autoFloor(t, db); f == nil || !f.Equal(h1) {
+		t.Fatalf("auto floor %v, want %s", f, h1)
+	}
+
+	// The state 0018 finds on such an install: video jobs nobody rated, the
+	// token catch-up done, the video catch-up not run.
+	videoJob(t, db, h1.Add(2*time.Minute), itOrg1, "completed")
+	videoJob(t, db, h2.Add(2*time.Minute), itOrg1, "completed")
+	if _, err := db.Exec(`INSERT INTO rater_state (catchup_completed_at, video_catchup_completed_at) VALUES (now(), NULL)
+		ON CONFLICT (singleton) DO UPDATE SET catchup_completed_at = now(), video_catchup_completed_at = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if res := rate(t, db, now.Add(-24*time.Hour), now); res.Video.RollupsWritten != 2 || res.Video.UnratedInReachHours != 0 {
+		t.Fatalf("routine rater run: %+v, want the catch-up to rate both hours' video", res.Video)
+	}
+
+	sent := len(m.bodies)
+	if code := push(t, db, m); code != exitOK {
+		t.Fatalf("push after the catch-up: exit %d", code)
+	}
+	if got := len(m.bodies) - sent; got != 2 {
+		t.Fatalf("%d hour(s) sent after the catch-up, want 2", got)
+	}
+	for _, b := range m.bodies[sent:] {
+		req := sentRequest(t, b)
+		if !reflect.DeepEqual(req.Kinds, []string{"token", "video"}) || len(req.Records) != 1 || len(req.VideoRecords) != 1 {
+			t.Fatalf("%s: kinds %v, %d token and %d video records; want both kinds, one of each", req.WindowStart, req.Kinds, len(req.Records), len(req.VideoRecords))
+		}
+	}
+	var accepted int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pushed_hour WHERE window_start IN ($1, $2)`, h1, h2).Scan(&accepted); err != nil || accepted != 2 {
+		t.Fatalf("%d of the two hours accepted (err %v)", accepted, err)
+	}
+	sent = len(m.bodies)
+	if code := push(t, db, m); code != exitOK || len(m.bodies) != sent {
+		t.Fatalf("next push: exit %d, %d request(s); want 0 and none", code, len(m.bodies)-sent)
+	}
+}

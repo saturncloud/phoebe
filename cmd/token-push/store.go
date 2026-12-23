@@ -128,8 +128,8 @@ type pushStore interface {
 	// Only such an hour may be sent as an empty snapshot.
 	HourEverSent(ctx context.Context, hour time.Time) (bool, error)
 	// UnsentHours lists, oldest first and at most limit, the hours before
-	// `before` that have rated_usage or rated_video_usage, come after the
-	// automatic re-send floor
+	// `before` that have rated_usage or rated_video_usage, come at or after
+	// the automatic re-send floor
 	// (token_push_state.auto_floor: the first hour accepted by a scheduled run),
 	// were never accepted (no pushed_hour row) and are not parked (no
 	// refused_hour row). No floor yet: none.
@@ -411,16 +411,19 @@ func (s pgStore) HourEverSent(ctx context.Context, hour time.Time) (bool, error)
 	return found, err
 }
 
-// unsentHoursQuery walks the hours after the automatic re-send floor one by
-// one and keeps those with usage (token or video), no pushed_hour row and no
+// unsentHoursQuery walks the hours from the automatic re-send floor on, one by
+// one, and keeps those with usage (token or video), no pushed_hour row and no
 // refused_hour row (a parked hour is re-checked separately, so it never uses
-// up the cap). With no token_push_state row the cross join is empty, so nothing qualifies until
+// up the cap). The floor hour itself is included: it was accepted when it
+// became the floor, but the rater's video catch-up deletes its pushed_hour row
+// when it adds video to it, and it must then be sent again. With no
+// token_push_state row the cross join is empty, so nothing qualifies until
 // a scheduled run has an hour accepted. Walking the series costs index probes
 // per hour since the floor, not a scan of all of rated_usage.
 const unsentHoursQuery = `
 SELECT g.h
   FROM token_push_state s,
-       generate_series(s.auto_floor + interval '1 hour', $1::timestamptz - interval '1 hour', interval '1 hour') AS g(h)
+       generate_series(s.auto_floor, $1::timestamptz - interval '1 hour', interval '1 hour') AS g(h)
  WHERE NOT EXISTS (SELECT 1 FROM pushed_hour p WHERE p.window_start = g.h)
    AND NOT EXISTS (SELECT 1 FROM refused_hour r WHERE r.window_start = g.h)
    AND (EXISTS (SELECT 1 FROM rated_usage ru WHERE ru.window_start = g.h)
@@ -610,8 +613,7 @@ func (s pgStore) RecordAccepted(ctx context.Context, hour time.Time, kinds []str
 // them), removes the hour's pushed_hour row so the hour counts as never
 // accepted and every run sends it again, and reports whether the hour is newly
 // partial: false when the same payload was already reported. It never sets
-// the automatic re-send floor: the floor hour itself is never re-sent, so only
-// a full acceptance may become it.
+// the automatic re-send floor: only a full acceptance may become it.
 func (s pgStore) RecordPartial(ctx context.Context, hour time.Time, summary, payloadSHA256 string) (bool, error) {
 	if len(summary) > maxRefusedMessage {
 		summary = summary[:maxRefusedMessage]

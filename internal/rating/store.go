@@ -49,7 +49,9 @@ type Store interface {
 	ListUnratedVideoHours(ctx context.Context, start, end time.Time) ([]time.Time, error)
 	// RateVideoHour rolls one hour of video_billing_event into
 	// rated_video_usage, video only, in its own transaction. The hour must be
-	// inside the video reach (VideoFloor).
+	// inside the video reach (VideoFloor). When it writes or removes video
+	// rollups it deletes the hour's pushed_hour row in the same transaction,
+	// so token-push sends the hour again.
 	RateVideoHour(ctx context.Context, hour time.Time) (VideoAggregateResult, error)
 	// CompleteVideoCatchUp marks the one-time video catch-up done.
 	CompleteVideoCatchUp(ctx context.Context) error
@@ -701,6 +703,19 @@ func (s *PostgresStore) RateVideoHour(ctx context.Context, hour time.Time) (Vide
 	r, err := aggregateVideoWindow(ctx, tx, hour, hour.Add(time.Hour))
 	if err != nil {
 		return VideoAggregateResult{}, err
+	}
+	if r.RollupsWritten > 0 || r.TombstonesWritten > 0 {
+		// The hour's token usage may already be accepted (a pushed_hour row),
+		// and token-push re-sends an hour outside its trailing window only
+		// if it has none. Without this the video just rated would never reach
+		// the manager. Deleting the row, in the transaction that writes the
+		// rollups, makes the hour never-accepted again: token-push sends it
+		// whole (the same token records, the video added) and records it
+		// accepted. Its pushed_usage rows stay, so it may still be sent as an
+		// empty snapshot and its held ids are kept.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pushed_hour WHERE window_start = $1`, hour); err != nil {
+			return VideoAggregateResult{}, fmt.Errorf("rating: mark video hour %s for re-sending: %w", hour.Format(time.RFC3339), err)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return VideoAggregateResult{}, fmt.Errorf("rating: commit: %w", err)
