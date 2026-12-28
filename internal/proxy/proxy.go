@@ -194,7 +194,17 @@ type Server struct {
 	// responseBuffers and dedicatedHolds are the replica-wide state behind the
 	// gateway protection bounds (see protection.go).
 	responseBuffers responseBufferBudget
-	dedicatedHolds  dedicatedColdHolds
+	// dedicatedHolds counts, per dedicated endpoint, the requests this replica
+	// is holding while that endpoint starts from zero
+	// (protection.maxDedicatedColdHoldsPerEndpoint). Per replica is the right
+	// scope: what the cap protects is this process's goroutines and buffered
+	// request bodies. Per endpoint keeps one tenant's burst at a cold endpoint
+	// from using up every other dedicated endpoint's holds.
+	dedicatedHolds keyedHolds
+
+	// sessionsInFlight counts the requests in flight per Dynamo session value
+	// (maxInFlightPerSessionValue).
+	sessionsInFlight keyedHolds
 
 	// topology annotates usage events with the graph's published topology
 	// revision and region (WithTopology). nil = not annotated.
@@ -1061,7 +1071,10 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// Shared and dedicated alike: tell Dynamo which conversation this is, so
 	// its next turn reaches the engine that holds its cache.
 	if r.Method == http.MethodPost && (routePath == "/v1/chat/completions" || routePath == "/v1/completions") {
-		setDynamoSession(r, routePath, id)
+		// The deferred release runs once the response has ended however it
+		// ended: rp.ServeHTTP below returns, or panics on an abort, only when
+		// the body is finished, and wake retries happen inside it.
+		defer s.setDynamoSession(r, routePath, id)()
 	}
 	// Force streaming usage so we never under-bill a streamed response.
 	if err := forceIncludeUsage(r); err != nil {

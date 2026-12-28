@@ -782,11 +782,11 @@ func TestNonStreamedBodyOverBufferLimitIsDeliveredAndMetered(t *testing.T) {
 	}
 }
 
-// The release returned by dedicatedColdHolds.acquire returns its hold once,
+// The release returned by keyedHolds.acquire returns its hold once,
 // however many times it is called, so a second release never takes another
 // request's hold on the same endpoint.
 func TestDedicatedColdHoldReleaseIsIdempotent(t *testing.T) {
-	var d dedicatedColdHolds
+	var d keyedHolds
 	first, ok := d.acquire("ep", 4)
 	if !ok {
 		t.Fatal("first acquire refused")

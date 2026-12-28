@@ -49,6 +49,16 @@ var clientSessionHeaders = []string{
 	"X-Session-Id", // OpenCode
 }
 
+// maxInFlightPerSessionValue is how many requests with one session value this
+// process sends to Dynamo at a time. Dynamo sends every request of a session
+// to one engine, however busy it is. That suits a conversation, which has one
+// request in flight and at most a few side calls. It does not suit an app that
+// sends the same prompt_cache_key, or the same example replies, with all its
+// requests: past this limit they go without a session, and Dynamo places them
+// by cache and load. It is a constant because it describes conversations, not
+// an install, and counts per process because an exact total is not needed.
+const maxInFlightPerSessionValue = 8
+
 // sessionKey identifies one conversation of one tenant. The source is part of
 // the key, so equal text from two sources gives two keys.
 type sessionKey struct {
@@ -57,10 +67,14 @@ type sessionKey struct {
 }
 
 // setDynamoSession replaces every session header on the engine-facing request
-// with the one phoebe derives, or with none when the request has no key. The
-// caller has already read the body; this never reads from the wire, and never
-// changes the body or the outcome of the request.
-func setDynamoSession(r *http.Request, routePath string, id identity.Identity) {
+// with the one phoebe derives, or with none when the request has no key or its
+// value already has maxInFlightPerSessionValue requests in flight. The caller
+// has already read the body; this never reads from the wire, and never changes
+// the body or the outcome of the request.
+//
+// The caller must call the returned function, which is never nil, when the
+// response has ended. A request sent without a session is not counted.
+func (s *Server) setDynamoSession(r *http.Request, routePath string, id identity.Identity) (release func()) {
 	body, _ := bufferedBytes(r)
 	key, ok := conversationKey(r.Header, routePath, body)
 	for name := range r.Header {
@@ -68,9 +82,16 @@ func setDynamoSession(r *http.Request, routePath string, id identity.Identity) {
 			delete(r.Header, name)
 		}
 	}
-	if ok {
-		r.Header.Set(dynamoSessionHeader, dynamoSessionValue(id, key))
+	if !ok {
+		return func() {}
 	}
+	value := dynamoSessionValue(id, key)
+	release, ok = s.sessionsInFlight.acquire(value, maxInFlightPerSessionValue)
+	if !ok {
+		return func() {}
+	}
+	r.Header.Set(dynamoSessionHeader, value)
+	return release
 }
 
 // isAgentSessionHeader reports the headers Dynamo v1.8.0 reads session and
@@ -149,9 +170,20 @@ func conversationKey(header http.Header, routePath string, body []byte) (session
 	return sessionKey{}, false
 }
 
-// openingDigest hashes a chat's messages up to and including the first
-// assistant message. ok is false when there is none: a first turn is routed
-// normally, so one-off requests never bind.
+// openingDigest hashes a chat's messages up to, but not including, the second
+// assistant message: the prompt, the first reply, and the user or tool
+// messages that answer it. On the second turn that is the whole list, and on
+// every later turn it is the same prefix. ok is false when there is no
+// assistant message: a first turn is routed normally.
+//
+// The messages after the first reply are included because a prompt may carry
+// one fixed example reply; stopping there would give every conversation of
+// that app the same key. With several examples the keys are still equal, which
+// maxInFlightPerSessionValue covers. A client that sends one turn as several
+// assistant messages does so on every later turn, so the digest then stops
+// inside that turn and stays the same. A client that rewrites its second
+// message later (removing a reminder it had appended, or an old tool result)
+// changes the key once; the cached prefix ends at that message as well.
 //
 // Every later turn of a conversation must give the same digest, so it covers
 // only what clients replay unchanged: each message's role and content, and
@@ -200,6 +232,7 @@ func openingDigest(messages []byte) (digest [sha256.Size]byte, ok bool) {
 		record('a', canonical.arguments(arguments))
 	}
 
+	replied := false
 	for message := range jsonElements(messages) {
 		var roleRaw, content, toolCalls, functionCall []byte
 		for key, value := range jsonMembers(message) {
@@ -215,6 +248,12 @@ func openingDigest(messages []byte) (digest [sha256.Size]byte, ok bool) {
 			}
 		}
 		role, _ := plainString(roleRaw)
+		if role == "assistant" {
+			if replied {
+				break
+			}
+			replied = true
+		}
 		record('m', sha256.Sum256([]byte(role)))
 
 		text('t', content)
@@ -257,12 +296,9 @@ func openingDigest(messages []byte) (digest [sha256.Size]byte, ok bool) {
 		if canonical.budget < 0 {
 			return digest, false
 		}
-		if role == "assistant" {
-			h.Sum(digest[:0])
-			return digest, true
-		}
 	}
-	return digest, false
+	h.Sum(digest[:0])
+	return digest, replied
 }
 
 const (

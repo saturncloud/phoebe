@@ -275,37 +275,35 @@ func (a *responseBufferAccount) close() {
 	}
 }
 
-// dedicatedColdHolds counts, per dedicated endpoint, the requests this replica
-// is holding while that endpoint starts from zero
-// (protection.maxDedicatedColdHoldsPerEndpoint). Per replica is the right
-// scope: what the cap protects is this process's goroutines and buffered
-// request bodies. Per endpoint keeps one tenant's burst at a cold endpoint
-// from using up every other dedicated endpoint's holds.
-type dedicatedColdHolds struct {
+// keyedHolds counts, per key, the requests this replica has in some state, up
+// to a limit per key. A key nobody holds has no entry. It backs the cold holds
+// per dedicated endpoint (Server.dedicatedHolds) and the requests in flight
+// per Dynamo session value (Server.sessionsInFlight).
+type keyedHolds struct {
 	mu   sync.Mutex
 	held map[string]int64
 }
 
-// acquire takes one hold on endpoint if fewer than limit are held, returning
+// acquire takes one hold on key if fewer than limit are held, returning
 // its release function. The release function is idempotent: only its first
 // call returns the hold, so a caller may call it from several exit paths.
-func (d *dedicatedColdHolds) acquire(endpoint string, limit int64) (func(), bool) {
+func (d *keyedHolds) acquire(key string, limit int64) (func(), bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.held == nil {
 		d.held = map[string]int64{}
 	}
-	if d.held[endpoint] >= limit {
+	if d.held[key] >= limit {
 		return nil, false
 	}
-	d.held[endpoint]++
+	d.held[key]++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if d.held[endpoint]--; d.held[endpoint] <= 0 {
-				delete(d.held, endpoint)
+			if d.held[key]--; d.held[key] <= 0 {
+				delete(d.held, key)
 			}
 		})
 	}, true

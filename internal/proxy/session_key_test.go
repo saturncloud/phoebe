@@ -1,18 +1,23 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/saturncloud/phoebe/internal/config"
+	"github.com/saturncloud/phoebe/internal/gateway"
 	"github.com/saturncloud/phoebe/internal/identity"
 	"github.com/saturncloud/phoebe/internal/logging"
 )
@@ -126,22 +131,43 @@ func TestSameOpeningDifferentFirstReplyGetsDifferentKeys(t *testing.T) {
 }
 
 func TestEveryLaterTurnOfAConversationGetsTheSameKey(t *testing.T) {
-	opening := sysMsg + "," + userMsg + "," + replyMsg
-	want := chatKey(t, opening+`,{"role":"user","content":"2"}`)
-	if want == "" {
-		t.Fatal("second turn has no key")
+	calls := `"tool_calls":[{"id":"c1","function":{"name":"a","arguments":"{}"}},{"id":"c2","function":{"name":"b","arguments":"{}"}}]`
+	results := `,{"role":"tool","tool_call_id":"c1","content":"1"},{"role":"tool","tool_call_id":"c2","content":"2"}`
+	for name, second := range map[string]string{ // the whole message list of turn 2
+		"plain chat":            sysMsg + "," + userMsg + "," + replyMsg + `,{"role":"user","content":"2"}`,
+		"parallel tool results": userMsg + `,{"role":"assistant",` + calls + `}` + results,
+		"one turn split into two assistant messages": userMsg + "," + replyMsg + `,{"role":"assistant",` + calls + `}` + results,
+		"one fixed example":                          sysMsg + "," + userMsg + "," + replyMsg + `,{"role":"user","content":"real"},{"role":"assistant","content":"r"},{"role":"user","content":"2"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := chatKey(t, second)
+			if want == "" {
+				t.Fatal("second turn has no key")
+			}
+			turns := second
+			for i := 0; i < 4; i++ {
+				turns += fmt.Sprintf(`,{"role":"assistant","content":"a%d"}`, i)
+				if got := chatKey(t, turns); got != want { // ends in a prefill
+					t.Fatalf("turn %d with a prefill: key=%q, want %q", i, got, want)
+				}
+				turns += fmt.Sprintf(`,{"role":"user","content":"q%d"}`, i)
+				if got := chatKey(t, turns); got != want {
+					t.Fatalf("turn %d: key=%q, want %q", i, got, want)
+				}
+			}
+			// Model, sampling and tools may change mid-conversation.
+			got, _ := forwardSession(t, sessionRequest{body: `{"tools":[],"temperature":1,"messages":[` + turns + `],"model":"m"}`})
+			if got != want {
+				t.Fatalf("key=%q after other fields changed, want %q", got, want)
+			}
+		})
 	}
-	turns := opening
-	for i := 0; i < 4; i++ {
-		turns += fmt.Sprintf(`,{"role":"user","content":"q%d"},{"role":"assistant","content":"a%d"}`, i, i)
-		if got := chatKey(t, turns+`,{"role":"user","content":"next"}`); got != want {
-			t.Fatalf("turn %d key=%q, want %q", i, got, want)
-		}
-	}
-	// Model, sampling and tools may change mid-conversation.
-	got, _ := forwardSession(t, sessionRequest{body: `{"tools":[],"temperature":1,"messages":[` + turns + `],"model":"m"}`})
-	if got != want {
-		t.Fatalf("key=%q after other fields changed, want %q", got, want)
+}
+
+func TestOneFixedExampleDoesNotShareAKey(t *testing.T) {
+	example := sysMsg + "," + userMsg + "," + replyMsg
+	if chatKey(t, example+`,{"role":"user","content":"a"}`) == chatKey(t, example+`,{"role":"user","content":"b"}`) {
+		t.Fatal("two conversations with the same example reply got the same key")
 	}
 }
 
@@ -493,4 +519,241 @@ func FuzzConversationKey(f *testing.F) {
 			}
 		}
 	})
+}
+
+func sessionHolds(s *Server) map[string]int64 {
+	s.sessionsInFlight.mu.Lock()
+	defer s.sessionsInFlight.mu.Unlock()
+	return maps.Clone(s.sessionsInFlight.held)
+}
+
+// dedicatedSessionRequest always has the same key.
+func dedicatedSessionRequest(up *url.URL, stream bool) *http.Request {
+	return dedicatedBoundRequest(up, fmt.Sprintf(`{"model":"m","messages":[],"prompt_cache_key":"constant","stream":%t}`, stream))
+}
+
+// An app that sends one constant key keeps at most 8 requests at a time on
+// that key; the rest reach the engine with no session and do not count.
+func TestBusySessionValueIsNotSentPastTheInFlightLimit(t *testing.T) {
+	const extra = 5
+	arrived := make(chan string, maxInFlightPerSessionValue+extra)
+	unblock := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- r.Header.Get(dynamoSessionHeader)
+		<-unblock
+		usageHandler().ServeHTTP(w, r)
+	}))
+	defer backend.Close()
+	up, _ := url.Parse(backend.URL)
+	s := newProtectedServer(config.ProtectionSettings{}, &recordingEmitter{})
+
+	var wg sync.WaitGroup
+	send := func(n int) (withKey int) {
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rr := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rr, dedicatedSessionRequest(up, false))
+				if rr.Code != http.StatusOK {
+					t.Errorf("status=%d", rr.Code)
+				}
+			}()
+		}
+		for i := 0; i < n; i++ {
+			if <-arrived != "" {
+				withKey++
+			}
+		}
+		return withKey
+	}
+	if got := send(maxInFlightPerSessionValue + extra); got != maxInFlightPerSessionValue {
+		t.Errorf("%d requests carried the key, want %d", got, maxInFlightPerSessionValue)
+	}
+	for _, held := range sessionHolds(s) {
+		if held != maxInFlightPerSessionValue {
+			t.Errorf("held=%d, want %d: a request without a key counted", held, maxInFlightPerSessionValue)
+		}
+	}
+	close(unblock)
+	wg.Wait()
+	if held := sessionHolds(s); len(held) != 0 {
+		t.Fatalf("not released: %v", held)
+	}
+	if got := send(1); got != 1 {
+		t.Error("the key did not come back once the value was idle")
+	}
+	wg.Wait()
+}
+
+// Every way a request can end returns its hold, and the empty entry is
+// removed. A leak would turn affinity off for that value for good.
+func TestSessionHoldIsReleasedHoweverTheRequestEnds(t *testing.T) {
+	held := func(t *testing.T, s *Server, want int) {
+		t.Helper()
+		if got := sessionHolds(s); len(got) != want {
+			t.Errorf("held=%v, want %d values", got, want) // also called off the test goroutine
+		}
+	}
+	serve := func(s *Server, req *http.Request) int {
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		return rr.Code
+	}
+	backend := func(t *testing.T, h http.HandlerFunc) *url.URL {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		up, _ := url.Parse(srv.URL)
+		return up
+	}
+	newServer := func() *Server { return newProtectedServer(config.ProtectionSettings{}, &recordingEmitter{}) }
+
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		t.Run(fmt.Sprint("completed with ", status), func(t *testing.T) {
+			s := newServer()
+			up := backend(t, func(w http.ResponseWriter, _ *http.Request) {
+				held(t, s, 1)
+				w.WriteHeader(status)
+			})
+			if code := serve(s, dedicatedSessionRequest(up, false)); code != status {
+				t.Fatalf("status=%d", code)
+			}
+			held(t, s, 0)
+		})
+	}
+
+	// A stream holds until its last byte, not until its headers.
+	stream := func(t *testing.T, s *Server, end func(cancel func(), finish chan<- struct{})) {
+		finish := make(chan struct{})
+		up := backend(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {}\n\n")
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+			}
+		})
+		front := httptest.NewServer(s.Handler())
+		defer front.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		in := dedicatedSessionRequest(up, true)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+"/v1/chat/completions", in.Body)
+		req.Header = in.Header
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if _, err := io.ReadFull(resp.Body, make([]byte, len("data: {}"))); err != nil {
+			t.Fatal(err)
+		}
+		held(t, s, 1)
+		end(cancel, finish)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		// The handler returns just after the client sees the end.
+		for deadline := time.Now().Add(5 * time.Second); len(sessionHolds(s)) != 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		held(t, s, 0)
+	}
+	t.Run("streamed to the end", func(t *testing.T) {
+		stream(t, newServer(), func(_ func(), finish chan<- struct{}) { close(finish) })
+	})
+	t.Run("client aborts mid-stream", func(t *testing.T) {
+		stream(t, newServer(), func(cancel func(), _ chan<- struct{}) { cancel() })
+	})
+
+	t.Run("upstream cannot be dialed", func(t *testing.T) {
+		s := newServer()
+		srv := httptest.NewServer(http.NotFoundHandler())
+		up, _ := url.Parse(srv.URL)
+		srv.Close()
+		if code := serve(s, dedicatedSessionRequest(up, false)); code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", code)
+		}
+		held(t, s, 0)
+	})
+
+	t.Run("cold, woken and retried", func(t *testing.T) {
+		engine := &coldToWarmBackend{warmBody: `{"model":"m","usage":{"prompt_tokens":1,"completion_tokens":1}}`}
+		up := backend(t, engine.ServeHTTP)
+		s := newServer()
+		s.WithWaker(&fakeWaker{backend: engine, onWake: func() { held(t, s, 1) }}, 5*time.Second)
+		req := dedicatedColdRequest(up, "r")
+		req.Header.Set("X-Session-Id", "x")
+		if code := serve(s, req); code != http.StatusOK || engine.requests.Load() < 2 {
+			t.Fatalf("status=%d engine requests=%d, want a served retry", code, engine.requests.Load())
+		}
+		held(t, s, 0)
+	})
+
+	t.Run("panic while the response is written", func(t *testing.T) {
+		s := newServer()
+		up := backend(t, usageHandler().ServeHTTP)
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("the writer's panic did not reach the handler")
+				}
+			}()
+			s.Handler().ServeHTTP(panickingWriter{httptest.NewRecorder(), func() { held(t, s, 1) }}, dedicatedSessionRequest(up, false))
+		}()
+		held(t, s, 0)
+	})
+}
+
+// panickingWriter panics on the first body write.
+type panickingWriter struct {
+	http.ResponseWriter
+	before func()
+}
+
+func (w panickingWriter) Write([]byte) (int, error) {
+	w.before()
+	panic("write failed")
+}
+
+func TestGatewayRouteGetsASessionKey(t *testing.T) {
+	engine := &sessionEngine{}
+	backend := httptest.NewServer(engine)
+	defer backend.Close()
+	up, _ := url.Parse(backend.URL)
+	s := newGatewayTestServer(t, &recordingEmitter{}, &mapResolver{m: map[[2]string]gateway.Resolution{
+		{"org-a", "m"}: {ResourceID: "tfm-1", BaseModel: "b", ServingMode: "shared", GraphK8sName: "g"},
+	}}, up)
+	req := gatewayRequest("org-a", conversationBody(userMsg+","+replyMsg))
+	req.Header.Set("X-Codex-Parent-Thread-Id", "raw")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	// The same tenant and conversation on a per-resource route: same value.
+	want := chatKey(t, userMsg+","+replyMsg)
+	if got := engine.header.Get(dynamoSessionHeader); rr.Code != http.StatusOK || got == "" || got != want {
+		t.Fatalf("status=%d key=%q, want %q", rr.Code, got, want)
+	}
+	if engine.header.Get("X-Codex-Parent-Thread-Id") != "" {
+		t.Error("a raw client id reached the engine")
+	}
+}
+
+func TestOrgHostRouteGetsASessionKey(t *testing.T) {
+	engine := &sessionEngine{}
+	backend := httptest.NewServer(engine)
+	defer backend.Close()
+	up, _ := url.Parse(backend.URL)
+	s := newOrgHostTestServer(t, nil, &fakeTierResolver{
+		dedicated: []gateway.DedicatedEndpoint{dedicatedRow("org-a", "m", "dep-1", up.Host)},
+	}, nil)
+	req := orgHostRequest(http.MethodPost, "/v1/chat/completions", "org-a", conversationBody(userMsg+","+replyMsg))
+	req.Header.Set("X-Codex-Parent-Thread-Id", "raw")
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	want, _ := forwardSession(t, sessionRequest{mode: identity.ServingModeDedicated, body: conversationBody(userMsg + "," + replyMsg)})
+	if got := engine.header.Get(dynamoSessionHeader); rr.Code != http.StatusOK || got == "" || got != want {
+		t.Fatalf("status=%d key=%q, want %q", rr.Code, got, want)
+	}
+	if engine.header.Get("X-Codex-Parent-Thread-Id") != "" {
+		t.Error("a raw client id reached the engine")
+	}
 }

@@ -162,7 +162,8 @@ endpoints, Phoebe works out one conversation key and always sets
 1. a client header: `X-Dynamo-Session-ID`, `X-Claude-Code-Agent-Id`,
    `X-Claude-Code-Session-Id`, `Thread-Id` or `X-Session-Id`;
 2. the body's `prompt_cache_key`;
-3. for chat, the messages up to and including the first assistant message.
+3. for chat with at least one assistant message, the messages before the
+   second assistant message: the prompt, the first reply and what answers it.
 
 With none of them (a first turn from a client that sends no id) no header is
 sent and Dynamo routes the request normally. The same happens when the body
@@ -172,10 +173,18 @@ The value sent is a hash of the trusted organization (or of the resource, when
 the route carries no organization) and one of a fixed number of slots: 4096 per
 tenant on a shared endpoint, 65536 on a dedicated one. Tenants never share a
 value, and one tenant cannot fill Dynamo's table of conversations and lock
-others out. The client's own session, parent-session and agent headers are
-removed. The value only picks an engine: cache isolation, admission and billing
-do not use it. `internal/proxy/session_key.go` explains what the message hash
-covers and why.
+others out. When 8 requests with one value are already in flight in a Phoebe
+process, further ones are sent without the header until one ends, so an app
+that sends the same `prompt_cache_key` or the same example replies with every
+request does not send all its load to one engine. The client's own session,
+parent-session and agent headers are removed. The value only picks an engine:
+cache isolation, admission and billing do not use it.
+
+An org-host request that Phoebe forwards to another cluster carries only its
+`Authorization`, `Content-Type` and `Accept` headers, so there the key can come
+only from the body.
+
+`internal/proxy/session_key.go` explains what the message hash covers and why.
 
 Dynamo tokenizes the rendered prompt and its WSPT queue charges uncached prompt
 tokens. Phoebe's pre-tokenization estimate avoids duplicating model chat
