@@ -151,6 +151,32 @@ speculative-prefill hints: those controls would bypass routing/tokenization or
 create background work outside the request's reservation. Unrelated `nvext`
 fields are preserved.
 
+### Conversation key (shared and dedicated endpoints)
+
+Dynamo can keep a conversation on the engine that already holds its cache. It
+does so only when its session affinity is turned on, which Atlas configures.
+For `/v1/chat/completions` and `/v1/completions`, on shared and dedicated
+endpoints, Phoebe works out one conversation key and always sets
+`X-Dynamo-Session-ID` itself. The first of these that is present is used:
+
+1. a client header: `X-Dynamo-Session-ID`, `X-Claude-Code-Agent-Id`,
+   `X-Claude-Code-Session-Id`, `Thread-Id` or `X-Session-Id`;
+2. the body's `prompt_cache_key`;
+3. for chat, the messages up to and including the first assistant message.
+
+With none of them (a first turn from a client that sends no id) no header is
+sent and Dynamo routes the request normally. The same happens when the body
+cannot be read as JSON: a missing key never fails a request.
+
+The value sent is a hash of the trusted organization (or of the resource, when
+the route carries no organization) and one of a fixed number of slots: 4096 per
+tenant on a shared endpoint, 65536 on a dedicated one. Tenants never share a
+value, and one tenant cannot fill Dynamo's table of conversations and lock
+others out. The client's own session, parent-session and agent headers are
+removed. The value only picks an engine: cache isolation, admission and billing
+do not use it. `internal/proxy/session_key.go` explains what the message hash
+covers and why.
+
 Dynamo tokenizes the rendered prompt and its WSPT queue charges uncached prompt
 tokens. Phoebe's pre-tokenization estimate avoids duplicating model chat
 templates while exact engine-side prompt work still controls settlement and

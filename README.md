@@ -36,6 +36,9 @@ trusts the identity headers atlas-auth injects.
   every proxy replica. Store outages bypass only this soft gate; authorization
   and independent usage metering remain enforced. See `internal/admission` and
   `docs/shared-tier-admission.md`.
+- **Conversation key.** Tells the inference router which conversation a chat or
+  text completion belongs to, so later turns reach the engine that holds its
+  cache. See `docs/shared-tier-admission.md`.
 
 It is **topology-independent**: it behaves identically whether the upstream is
 an engine directly (Shape A) or a router (Shape B), and acts as the stable
