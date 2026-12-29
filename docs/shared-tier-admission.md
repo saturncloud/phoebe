@@ -161,7 +161,8 @@ endpoints, Phoebe works out one conversation key and always sets
 
 1. a client header: `X-Dynamo-Session-ID`, `X-Claude-Code-Agent-Id`,
    `X-Claude-Code-Session-Id`, `Thread-Id` or `X-Session-Id`;
-2. the body's `prompt_cache_key`;
+2. the body's `prompt_cache_key` (document it for chat only: Dynamo 1.8.0
+   answers 400 to the field on `/v1/completions`);
 3. for chat with at least one assistant message, the messages before the
    second assistant message: the prompt, the first reply and what answers it.
 
