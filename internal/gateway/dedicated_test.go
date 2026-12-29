@@ -140,6 +140,9 @@ func TestDedicatedInvalidRowsAreNotIndexed(t *testing.T) {
 		"forward with path":  {"upstream": "", "forward_url": "https://acme-inference.spoke.example.com/v1"},
 		"forward with query": {"upstream": "", "forward_url": "https://h.example.com?x=1"},
 		"forward with user":  {"upstream": "", "forward_url": "https://u:p@h.example.com"},
+		"unknown task":       {"task": "transcription"},
+		"task wrong case":    {"task": "Rerank"},
+		"rerank with video":  {"task": "rerank", "video_limits": `{"sizes":["1280x720"]}`},
 	}
 	for name, override := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -147,6 +150,21 @@ func TestDedicatedInvalidRowsAreNotIndexed(t *testing.T) {
 			model := "my-endpoint"
 			if _, err := r.ResolveDedicated(context.Background(), "org-1", model); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("invalid row indexed: err=%v", err)
+			}
+		})
+	}
+}
+
+// TestDedicatedRowTask: the task key is read verbatim for every known value,
+// and a row without it (written before #66 part 2) has the empty task, which
+// the org host serves as it always has.
+func TestDedicatedRowTask(t *testing.T) {
+	for _, task := range []string{"", TaskChat, TaskEmbedding, TaskVideoGeneration, TaskRerank} {
+		t.Run("task="+task, func(t *testing.T) {
+			r, _, _ := startedRegistry(t, dedicatedCM("tf-endpoint-dep-1", map[string]string{"task": task}))
+			ep, err := r.ResolveDedicated(context.Background(), "org-1", "my-endpoint")
+			if err != nil || ep.Task != task {
+				t.Fatalf("row = %+v (%v), want task %q", ep, err, task)
 			}
 		})
 	}

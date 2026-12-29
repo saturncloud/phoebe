@@ -295,6 +295,14 @@ type Identity struct {
 	// video is served on the org host only, and no route stamps
 	// X-Saturn-Video-Limits). FromRequest always leaves it empty.
 	VideoLimits string
+	// Task is the catalog task of the dedicated endpoint serving the request
+	// (gateway.DedicatedEndpoint.Task). Like VideoLimits it is never read from
+	// a request header: phoebe sets it from the endpoint's registry row on the
+	// org host only (#66 part 2), so it is empty on the shared gateway, on
+	// every per-resource route and on every shared request. It decides which
+	// inference paths the request may take (proxy.taskInferencePathAllowed).
+	// FromRequest always leaves it empty.
+	Task string
 	// OrgHost reports the request arrived on an org host (HeaderOrgHost ==
 	// "true"). The org comes from the edge (OrgID); phoebe resolves the
 	// endpoint from the registry and fills the routing and billing fields.

@@ -1,6 +1,10 @@
 package proxy
 
-import "context"
+import (
+	"context"
+
+	"github.com/saturncloud/phoebe/internal/gateway"
+)
 
 // The OpenAI-shaped refusals of the org host and the shared gateway (issue
 // #71, tenant-domains design 3.2). No body names the requested model, so no
@@ -94,6 +98,19 @@ var (
 		Code:    "adapter_not_loaded",
 	}
 )
+
+// orgHostWrongTaskPath answers an inference path the resolved endpoint does
+// not serve: a rerank endpoint asked for chat, completions or embeddings, or
+// any other endpoint asked for rerank. It keeps the not_found code of an
+// unknown path (no new code for callers to handle); the message says which
+// path the endpoint does serve, since the path itself exists on this host.
+func orgHostWrongTaskPath(task string) clientError {
+	msg := "This endpoint does not serve the rerank API: POST /v1/rerank is served by rerank endpoints only."
+	if task == gateway.TaskRerank {
+		msg = "This endpoint serves the rerank API only: POST /v1/rerank."
+	}
+	return clientError{Message: msg, Type: "invalid_request_error", Code: "not_found"}
+}
 
 // orgHostWrongEndpointHost answers a shared model sent to the org host.
 func orgHostWrongEndpointHost(sharedBaseURL string) clientError {

@@ -37,7 +37,7 @@ func TestAuthorizedModelDiscoveryPath(t *testing.T) {
 func TestBoundRequestAllowed(t *testing.T) {
 	allow := "org/adapter"
 	for _, path := range []string{"/health", "/live", "/v1/models", "/v1/models/org/adapter"} {
-		if !boundRequestAllowed("GET", path, allow) {
+		if !boundRequestAllowed("GET", path, allow, "") {
 			t.Fatalf("GET %s must be allowed", path)
 		}
 	}
@@ -45,10 +45,10 @@ func TestBoundRequestAllowed(t *testing.T) {
 		"/metrics", "/busy_threshold", "/docs", "/openapi.json", "/unknown",
 		"/v1/models/org/sibling", "/v1/models/org/adapter/ready",
 	} {
-		if boundRequestAllowed("GET", path, allow) {
+		if boundRequestAllowed("GET", path, allow, "") {
 			t.Fatalf("GET %s must be blocked", path)
 		}
-		if boundRequestAllowed("HEAD", path, allow) {
+		if boundRequestAllowed("HEAD", path, allow, "") {
 			t.Fatalf("HEAD %s must be blocked", path)
 		}
 	}
@@ -57,7 +57,7 @@ func TestBoundRequestAllowed(t *testing.T) {
 	// handleProxy answers it locally (204) rather than forwarding it — so
 	// Dynamo can never answer a preflight for a graph-wide admin route.
 	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings"} {
-		if !boundRequestAllowed("OPTIONS", path, allow) {
+		if !boundRequestAllowed("OPTIONS", path, allow, "") {
 			t.Fatalf("browser preflight on %s must be allowed", path)
 		}
 	}
@@ -65,21 +65,21 @@ func TestBoundRequestAllowed(t *testing.T) {
 		"/metrics", "/busy_threshold", "/docs", "/openapi.json", "/unknown",
 		"/future-admin", "/v1/models", "/v1/models/org/sibling", "/health", "/live",
 	} {
-		if boundRequestAllowed("OPTIONS", path, allow) {
+		if boundRequestAllowed("OPTIONS", path, allow, "") {
 			t.Fatalf("OPTIONS %s must be blocked (admin-surface preflight disclosure)", path)
 		}
 	}
 	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings"} {
-		if !boundRequestAllowed("POST", path, allow) {
+		if !boundRequestAllowed("POST", path, allow, "") {
 			t.Fatalf("POST %s must be allowed", path)
 		}
 	}
-	if boundRequestAllowed("POST", "/v1/responses", allow) {
+	if boundRequestAllowed("POST", "/v1/responses", allow, "") {
 		t.Fatal("Responses API must remain closed until its usage schema is billable")
 	}
 	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
 		for _, path := range []string{"/unknown", "/v1/models", "/metrics", "/busy_threshold"} {
-			if boundRequestAllowed(method, path, allow) {
+			if boundRequestAllowed(method, path, allow, "") {
 				t.Fatalf("%s %s must be blocked", method, path)
 			}
 		}
@@ -95,20 +95,20 @@ func TestBoundRequestAllowed(t *testing.T) {
 // data once sanitized.
 func TestBoundRequestAllowedModelListRequiresNonEmptyAllowList(t *testing.T) {
 	for _, allow := range []string{"  ", " , , ", ","} {
-		if boundRequestAllowed("GET", "/v1/models", allow) {
+		if boundRequestAllowed("GET", "/v1/models", allow, "") {
 			t.Fatalf("GET /v1/models with empty-parsing allow-list %q must be blocked", allow)
 		}
-		if boundRequestAllowed("HEAD", "/v1/models", allow) {
+		if boundRequestAllowed("HEAD", "/v1/models", allow, "") {
 			t.Fatalf("HEAD /v1/models with empty-parsing allow-list %q must be blocked", allow)
 		}
-		if !boundRequestAllowed("GET", "/health", allow) {
+		if !boundRequestAllowed("GET", "/health", allow, "") {
 			t.Fatalf("GET /health must stay routable with allow-list %q", allow)
 		}
-		if !boundRequestAllowed("GET", "/live", allow) {
+		if !boundRequestAllowed("GET", "/live", allow, "") {
 			t.Fatalf("GET /live must stay routable with allow-list %q", allow)
 		}
 	}
-	if !boundRequestAllowed("GET", "/v1/models", "m") {
+	if !boundRequestAllowed("GET", "/v1/models", "m", "") {
 		t.Fatal("GET /v1/models with a real allow-list must be allowed")
 	}
 }
