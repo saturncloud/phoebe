@@ -194,7 +194,17 @@ type Server struct {
 	// responseBuffers and dedicatedHolds are the replica-wide state behind the
 	// gateway protection bounds (see protection.go).
 	responseBuffers responseBufferBudget
-	dedicatedHolds  dedicatedColdHolds
+	// dedicatedHolds counts, per dedicated endpoint, the requests this replica
+	// is holding while that endpoint starts from zero
+	// (protection.maxDedicatedColdHoldsPerEndpoint). Per replica is the right
+	// scope: what the cap protects is this process's goroutines and buffered
+	// request bodies. Per endpoint keeps one tenant's burst at a cold endpoint
+	// from using up every other dedicated endpoint's holds.
+	dedicatedHolds keyedHolds
+
+	// sessionsInFlight counts the requests in flight per Dynamo session value
+	// (maxInFlightPerSessionValue).
+	sessionsInFlight keyedHolds
 
 	// topology annotates usage events with the graph's published topology
 	// revision and region (WithTopology). nil = not annotated.
@@ -815,26 +825,22 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		graphCapacity, graphRequestCapacity := s.publishedGraphCapacities(id.GraphK8sName)
 		enforceAdmission := s.admitter != nil && (s.settings.Admission.Enabled || trustedPolicyEnvelopePresent(id) ||
 			(graphCapacity.Any() && id.OrgID != ""))
-		tenantIdentity := id.OrgID
-		if tenantIdentity == "" {
-			if enforceAdmission {
-				// A missing organization is a broken trusted identity contract, not
-				// a Valkey outage. Reject before deriving cache/scheduler tenancy so
-				// it can never enter the admission fail-open path.
-				s.log.Error.Printf("admission: missing trusted organization identity request_id=%s", requestID)
-				http.Error(w, "shared inference identity unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			// During the admission-disabled compatibility window, historical
-			// per-resource routes may not yet stamp OrgID. Preserve availability
-			// without putting every such route in one empty-org cache namespace:
-			// ResourceID is trusted, mandatory, and unique to the authorized route.
-			// This fallback applies only when admission is not enforced: either
-			// admission.enabled=false and no part of the trusted envelope is
-			// present, or no admission store is configured. A request carrying
-			// any part of the envelope without an OrgID is refused above (503).
-			tenantIdentity = "resource:" + id.ResourceID
+		if id.OrgID == "" && enforceAdmission {
+			// A missing organization is a broken trusted identity contract, not
+			// a Valkey outage. Reject before deriving cache/scheduler tenancy so
+			// it can never enter the admission fail-open path.
+			s.log.Error.Printf("admission: missing trusted organization identity request_id=%s", requestID)
+			http.Error(w, "shared inference identity unavailable", http.StatusServiceUnavailable)
+			return
 		}
+		// During the admission-disabled compatibility window, historical
+		// per-resource routes may not yet stamp OrgID. Preserve availability by
+		// falling back to the resource (trustedTenant). The fallback applies
+		// only when admission is not enforced: either admission.enabled=false
+		// and no part of the trusted envelope is present, or no admission store
+		// is configured. A request carrying any part of the envelope without an
+		// OrgID is refused above (503).
+		tenantIdentity := trustedTenant(id)
 		var organizationLimits, ownerLimits admission.RateLimits
 		var groupScopes []admission.GroupScope
 		var graph string
@@ -1061,6 +1067,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if clientUsage.stream && !identityEncodingAllowed(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 		http.Error(w, "identity response encoding is required for streaming inference", http.StatusNotAcceptable)
 		return
+	}
+	// Shared and dedicated alike: tell Dynamo which conversation this is, so
+	// its next turn reaches the engine that holds its cache.
+	if r.Method == http.MethodPost && (routePath == "/v1/chat/completions" || routePath == "/v1/completions") {
+		// The deferred release runs once the response has ended however it
+		// ended: rp.ServeHTTP below returns, or panics on an abort, only when
+		// the body is finished, and wake retries happen inside it.
+		defer s.setDynamoSession(r, routePath, id)()
 	}
 	// Force streaming usage so we never under-bill a streamed response.
 	if err := forceIncludeUsage(r); err != nil {
